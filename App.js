@@ -7,6 +7,7 @@ import { auth } from './Firebase';
 import UserOrders from './Orders';
 import Home from './Home';
 import LoginScreen from './Login'; // create this component if not already
+import Profile from './Profile';
 
 const Stack = createNativeStackNavigator();
 
@@ -34,6 +35,7 @@ export default function App() {
 
         )}
                   <Stack.Screen name="Orders" component={UserOrders} />
+                  <Stack.Screen name="Account" component={Profile} />
 
       </Stack.Navigator>
     </NavigationContainer>
