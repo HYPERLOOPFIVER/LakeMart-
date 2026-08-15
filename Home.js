@@ -18,7 +18,7 @@ import {
   Platform
 } from 'react-native';
 import { collection, getDocs, doc, getDoc, updateDoc, addDoc, deleteDoc, query, where, limit, setDoc, writeBatch, documentId } from 'firebase/firestore';
-import { db, auth,firestoreDoc } from './Firebase';
+import { db, auth } from './Firebase';
 import { useNavigation } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons, Feather, MaterialCommunityIcons, AntDesign, FontAwesome5 } from '@expo/vector-icons';
@@ -158,7 +158,7 @@ useEffect(() => {
     }
   };
 
- const fetchActiveOrders = async (userId, setActiveOrders) => {
+ const fetchActiveOrders = async (userId) => {
   try {
     const ordersRef = collection(db, 'users', userId, 'orders');
     const q = query(ordersRef, where('status', 'in', [
@@ -174,7 +174,7 @@ useEffect(() => {
 
       if (orderData.shopId) {
         try {
-          const shopRef = firestoreDoc(db, 'shops', orderData.shopId);
+          const shopRef = doc(db, 'shops', orderData.shopId);
           const shopSnap = await getDoc(shopRef);
           if (shopSnap.exists()) {
             shopName = shopSnap.data().name;
@@ -1300,6 +1300,7 @@ const handleCheckout = async () => {
         
         <View style={styles.headerActions}>
           <TouchableOpacity
+            testID="home-wishlist-header-button"
             style={styles.headerButton}
             onPress={() => navigation.navigate('Wishlist')}
           >
@@ -1307,13 +1308,14 @@ const handleCheckout = async () => {
           </TouchableOpacity>
           
           <TouchableOpacity 
+            testID="home-cart-button"
             style={styles.cartButton}
             onPress={() => setIsCartOpen(true)}
           >
             <Ionicons name="cart-outline" size={24} color="#333" />
             {cartItems.length > 0 && (
               <View style={styles.cartBadge}>
-                <Text style={styles.cartBadgeText}>{getTotalCartItems()}</Text>
+                <Text testID="home-cart-badge" style={styles.cartBadgeText}>{getTotalCartItems()}</Text>
               </View>
             )}
           </TouchableOpacity>
@@ -1414,6 +1416,7 @@ const handleCheckout = async () => {
                       style={styles.productImage}
                     />
                     <TouchableOpacity 
+                      testID="home-wishlist-button"
                       style={styles.wishlistButton}
                       onPress={() => toggleAddToWishlist(item.id)}
                     >
@@ -1532,6 +1535,7 @@ const handleCheckout = async () => {
                     style={styles.productImage}
                   />
                   <TouchableOpacity 
+                    testID="home-wishlist-button"
                     style={styles.wishlistButton}
                     onPress={() => toggleAddToWishlist(item.id)}
                   >
