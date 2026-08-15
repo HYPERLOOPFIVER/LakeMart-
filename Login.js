@@ -102,13 +102,7 @@ const LoginScreen = ({ navigation }) => {
         await AsyncStorage.removeItem('quickmart_email');
       }
       
-      await AsyncStorage.setItem('isLoggedIn', 'true');
-      
-      // Navigate to main app screen
-      setTimeout(() => {
-        navigation.replace('Home');
-      }, 300);
-      
+      // The root navigator swaps to the authenticated stack on auth state change.
     } catch (err) {
       console.error('Login error:', err);
       setError(getReadableErrorMessage(err.code || err.message));

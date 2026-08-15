@@ -29,13 +29,14 @@ export default function App() {
     <NavigationContainer>
       <Stack.Navigator>
         {user ? (
-          <Stack.Screen name="Home" component={Home}  />
+          <>
+            <Stack.Screen name="Home" component={Home} />
+            <Stack.Screen name="Orders" component={UserOrders} />
+            <Stack.Screen name="Account" component={Profile} />
+          </>
         ) : (
           <Stack.Screen name="LoginScreen" component={LoginScreen} />
-
         )}
-                  <Stack.Screen name="Orders" component={UserOrders} />
-                  <Stack.Screen name="Account" component={Profile} />
 
       </Stack.Navigator>
     </NavigationContainer>
