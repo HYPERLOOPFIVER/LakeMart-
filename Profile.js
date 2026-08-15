@@ -6,7 +6,6 @@ import {
   Image,
   TouchableOpacity,
   ScrollView,
-  ActivityIndicator,
   FlatList,
   SafeAreaView,
   Platform,
@@ -18,12 +17,15 @@ import {
   doc, 
   getDoc, 
   query, 
-  where, 
   orderBy 
 } from 'firebase/firestore';
 import { db, auth } from './Firebase';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useNavigation } from '@react-navigation/native';
+import EmptyState from './components/EmptyState';
+import LoadingView from './components/LoadingView';
+import { getShopName, getUserData } from './utils/firestore';
+import { formatCurrency, formatLongDate, toDate } from './utils/format';
+import { loadRecentlyViewed } from './utils/recentlyViewed';
 import { 
   User, 
   ShoppingBag, 
@@ -76,7 +78,7 @@ export default function Profile() {
         await fetchUserData(user.uid);
         await fetchOrders(user.uid);
         await fetchWishlist(user.uid);
-        loadRecentlyViewed();
+        loadRecentlyViewed().then(setRecentlyViewed);
       } else {
         navigation.navigate('Login');
       }
@@ -88,12 +90,9 @@ export default function Profile() {
 
   const fetchUserData = async (userId) => {
     try {
-      const userDoc = await getDoc(doc(db, 'users', userId));
-      if (userDoc.exists()) {
-        setUserData({
-          id: userDoc.id,
-          ...userDoc.data()
-        });
+      const user = await getUserData(userId);
+      if (user) {
+        setUserData(user);
       }
     } catch (error) {
       console.error("Error fetching user data:", error);
@@ -109,13 +108,12 @@ export default function Profile() {
       const ordersData = [];
       for (const docSnapshot of querySnapshot.docs) {
         const orderData = docSnapshot.data();
-        const shopDoc = await getDoc(doc(db, 'shops', orderData.shopId));
-        
+
         ordersData.push({
           id: docSnapshot.id,
           ...orderData,
-          shopName: shopDoc.exists() ? shopDoc.data().name : 'Unknown Shop',
-          createdDate: orderData.createdAt?.toDate() || new Date()
+          shopName: await getShopName(orderData.shopId),
+          createdDate: toDate(orderData.createdAt) || new Date()
         });
       }
       
@@ -146,17 +144,6 @@ export default function Profile() {
       setWishlist(wishlistItems);
     } catch (error) {
       console.error("Error fetching wishlist:", error);
-    }
-  };
-
-  const loadRecentlyViewed = async () => {
-    try {
-      const storedRecentlyViewed = await AsyncStorage.getItem('recentlyViewed');
-      if (storedRecentlyViewed) {
-        setRecentlyViewed(JSON.parse(storedRecentlyViewed));
-      }
-    } catch (error) {
-      console.error("Error loading recently viewed items:", error);
     }
   };
 
@@ -196,21 +183,13 @@ export default function Profile() {
     return 'U';
   };
 
-  const formatDate = (date) => {
-    if (!date) return '';
-    return date.toLocaleDateString('en-US', {
-      day: 'numeric',
-      month: 'short',
-      year: 'numeric'
-    });
-  };
-
   if (loading) {
     return (
-      <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color={COLORS.primary} />
-        <Text style={styles.loadingText}>Loading your profile...</Text>
-      </View>
+      <LoadingView
+        message="Loading your profile..."
+        color={COLORS.primary}
+        backgroundColor={COLORS.background}
+      />
     );
   }
 
@@ -238,7 +217,7 @@ export default function Profile() {
           {getOrderStatusIcon(item.status)}
           <Text style={styles.orderStatusText}>{getOrderStatusText(item.status)}</Text>
         </View>
-        <Text style={styles.orderDate}>{formatDate(item.createdDate)}</Text>
+        <Text style={styles.orderDate}>{formatLongDate(item.createdDate)}</Text>
       </View>
       
       <View style={styles.orderShop}>
@@ -272,7 +251,7 @@ export default function Profile() {
       <View style={styles.orderFooter}>
         <View style={styles.orderTotal}>
           <Text style={styles.orderTotalLabel}>Total: </Text>
-          <Text style={styles.orderTotalAmount}>₹{item.totalAmount?.toFixed(2) || '0.00'}</Text>
+          <Text style={styles.orderTotalAmount}>{formatCurrency(item.totalAmount)}</Text>
         </View>
         <View style={styles.orderDetailsBtn}>
           <Text style={styles.orderDetailsBtnText}>View Details</Text>
@@ -338,46 +317,37 @@ export default function Profile() {
     </TouchableOpacity>
   );
 
-  const renderEmptyOrders = () => (
-    <View style={styles.emptyState}>
-      <ShoppingBag size={48} color={COLORS.textSecondary} />
-      <Text style={styles.emptyStateTitle}>No Orders Yet</Text>
-      <Text style={styles.emptyStateText}>Your orders will appear here</Text>
-      <TouchableOpacity 
-        style={styles.shopNowBtn} 
-        onPress={() => navigation.navigate('Home')}
-      >
-        <Text style={styles.shopNowBtnText}>Shop Now</Text>
-      </TouchableOpacity>
-    </View>
+  const renderEmpty = (icon, title, message, actionLabel) => (
+    <EmptyState
+      icon={icon}
+      title={title}
+      message={message}
+      actionLabel={actionLabel}
+      onAction={() => navigation.navigate('Home')}
+      colors={COLORS}
+      style={styles.emptyState}
+    />
   );
 
-  const renderEmptyWishlist = () => (
-    <View style={styles.emptyState}>
-      <Heart size={48} color={COLORS.textSecondary} />
-      <Text style={styles.emptyStateTitle}>Your Wishlist is Empty</Text>
-      <Text style={styles.emptyStateText}>Save your favorite items here</Text>
-      <TouchableOpacity 
-        style={styles.shopNowBtn} 
-        onPress={() => navigation.navigate('Home')}
-      >
-        <Text style={styles.shopNowBtnText}>Browse Products</Text>
-      </TouchableOpacity>
-    </View>
+  const renderEmptyOrders = () => renderEmpty(
+    <ShoppingBag size={48} color={COLORS.textSecondary} />,
+    'No Orders Yet',
+    'Your orders will appear here',
+    'Shop Now'
   );
 
-  const renderEmptyRecent = () => (
-    <View style={styles.emptyState}>
-      <Clock size={48} color={COLORS.textSecondary} />
-      <Text style={styles.emptyStateTitle}>No Recently Viewed Items</Text>
-      <Text style={styles.emptyStateText}>Your recently viewed products will appear here</Text>
-      <TouchableOpacity 
-        style={styles.shopNowBtn} 
-        onPress={() => navigation.navigate('Home')}
-      >
-        <Text style={styles.shopNowBtnText}>Start Shopping</Text>
-      </TouchableOpacity>
-    </View>
+  const renderEmptyWishlist = () => renderEmpty(
+    <Heart size={48} color={COLORS.textSecondary} />,
+    'Your Wishlist is Empty',
+    'Save your favorite items here',
+    'Browse Products'
+  );
+
+  const renderEmptyRecent = () => renderEmpty(
+    <Clock size={48} color={COLORS.textSecondary} />,
+    'No Recently Viewed Items',
+    'Your recently viewed products will appear here',
+    'Start Shopping'
   );
 
   return (
@@ -563,18 +533,6 @@ const styles = StyleSheet.create({
   scrollContent: {
     paddingHorizontal: 16,
     paddingVertical: 20,
-  },
-  loadingContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: COLORS.background,
-  },
-  loadingText: {
-    marginTop: 12,
-    fontSize: 16,
-    color: COLORS.text,
-    fontWeight: '500',
   },
   errorContainer: {
     flex: 1,
@@ -770,29 +728,6 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.05,
     shadowRadius: 8,
     elevation: 2,
-  },
-  emptyStateTitle: {
-    fontSize: 18,
-    fontWeight: '600',
-    color: COLORS.text,
-    marginTop: 16,
-    marginBottom: 8,
-  },
-  emptyStateText: {
-    fontSize: 14,
-    color: COLORS.textSecondary,
-    marginBottom: 16,
-  },
-  shopNowBtn: {
-    backgroundColor: COLORS.primary,
-    paddingVertical: 10,
-    paddingHorizontal: 20,
-    borderRadius: 8,
-  },
-  shopNowBtnText: {
-    color: COLORS.white,
-    fontWeight: '600',
-    fontSize: 14,
   },
 
   // Orders List

@@ -17,17 +17,40 @@ import {
   StatusBar,
   Platform
 } from 'react-native';
-import { collection, getDocs, doc, getDoc, updateDoc, addDoc, deleteDoc, query, where, limit, setDoc, writeBatch, documentId } from 'firebase/firestore';
-import { db, auth,firestoreDoc } from './Firebase';
+import { collection, getDocs, doc, updateDoc, addDoc, deleteDoc, query, where, limit, writeBatch } from 'firebase/firestore';
+import { db, auth } from './Firebase';
 import { useNavigation } from '@react-navigation/native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons, Feather, MaterialCommunityIcons, AntDesign, FontAwesome5 } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Location from 'expo-location';
-import Toast from 'react-native-toast-message';
 import { increment } from "firebase/firestore";
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { RefreshControl } from 'react-native';
+import BottomNavBar from './components/BottomNavBar';
+import {
+  clearCart,
+  emptyCartPayload,
+  getCartItemCount,
+  getCartSubtotal,
+  loadCartItems,
+  loadCartWithProducts,
+  saveCartItems,
+} from './utils/cart';
+import { getShopData, getShopName, getUserData } from './utils/firestore';
+import {
+  formatCurrency,
+  PLACEHOLDER_IMAGE_MEDIUM,
+  PLACEHOLDER_IMAGE_SMALL,
+  shortId,
+} from './utils/format';
+import {
+  ACTIVE_ORDER_STATUSES,
+  getActiveOrderStatusColor,
+  getActiveOrderStatusText,
+} from './utils/orderStatus';
+import { calculateOrderTotals, DELIVERY_FEE, TAX_RATE } from './utils/pricing';
+import { addRecentlyViewed, loadRecentlyViewed, saveRecentlyViewed } from './utils/recentlyViewed';
+import { reportError, showError, showInfo, showSuccess, showWarning } from './utils/toast';
 
 const { width, height } = Dimensions.get('window');
 
@@ -111,8 +134,8 @@ useEffect(() => {
     // Generate delivery time slots
     generateTimeSlots();
     
-    // Load recently viewed from AsyncStorage
-    loadRecentlyViewed();
+    // Load recently viewed from device storage
+    loadRecentlyViewed().then(setRecentlyViewed);
 
     // Request location permissions
     requestLocationPermission();
@@ -131,24 +154,12 @@ useEffect(() => {
     }
   };
 
-  const loadRecentlyViewed = async () => {
-    try {
-      const storedItems = await AsyncStorage.getItem('recentlyViewed');
-      if (storedItems) {
-        setRecentlyViewed(JSON.parse(storedItems));
-      }
-    } catch (error) {
-      console.error("Error loading recently viewed items:", error);
-    }
-  };
-
   const fetchUserData = async (userId) => {
     try {
-      const userDoc = await getDoc(doc(db, 'users', userId));
-      if (userDoc.exists()) {
-        const userData = userDoc.data();
+      const userData = await getUserData(userId);
+      if (userData) {
         setUserName(userData.displayName || userData.firstName || '');
-        
+
         if (userData.address) {
           setUserAddress(userData.address);
         }
@@ -158,44 +169,29 @@ useEffect(() => {
     }
   };
 
- const fetchActiveOrders = async (userId, setActiveOrders) => {
-  try {
-    const ordersRef = collection(db, 'users', userId, 'orders');
-    const q = query(ordersRef, where('status', 'in', [
-      'pending', 'confirmed', 'preparing', 'out_for_delivery'
-    ]));
-    
-    const querySnapshot = await getDocs(q);
-    const orders = [];
+  const fetchActiveOrders = async (userId) => {
+    try {
+      const ordersRef = collection(db, 'users', userId, 'orders');
+      const q = query(ordersRef, where('status', 'in', ACTIVE_ORDER_STATUSES));
 
-    for (const orderDoc of querySnapshot.docs) {
-      const orderData = orderDoc.data();
-      let shopName = 'Unknown Shop';
+      const querySnapshot = await getDocs(q);
+      const orders = [];
 
-      if (orderData.shopId) {
-        try {
-          const shopRef = firestoreDoc(db, 'shops', orderData.shopId);
-          const shopSnap = await getDoc(shopRef);
-          if (shopSnap.exists()) {
-            shopName = shopSnap.data().name;
-          }
-        } catch (error) {
-          console.error("Error fetching shop details:", error);
-        }
+      for (const orderDoc of querySnapshot.docs) {
+        const orderData = orderDoc.data();
+
+        orders.push({
+          id: orderDoc.id,
+          ...orderData,
+          shopName: await getShopName(orderData.shopId)
+        });
       }
 
-      orders.push({
-        id: orderDoc.id,
-        ...orderData,
-        shopName
-      });
+      setActiveOrders(orders);
+    } catch (error) {
+      console.error("Error fetching active orders:", error);
     }
-
-    setActiveOrders(orders);
-  } catch (error) {
-    console.error("Error fetching active orders:", error);
-  }
-};
+  };
 
   const loadSearchHistory = async (userId) => {
     try {
@@ -383,22 +379,12 @@ useEffect(() => {
           address: userAddress
         });
         setIsEditingAddress(false);
-        Toast.show({
-          type: 'success',
-          text1: 'Address saved successfully!'
-        });
+        showSuccess('Address saved successfully!');
       } catch (error) {
-        console.error("Error updating address:", error);
-        Toast.show({
-          type: 'error',
-          text1: 'Failed to save address'
-        });
+        reportError("Error updating address", error, 'Failed to save address');
       }
     } else {
-      Toast.show({
-        type: 'info',
-        text1: 'Please login to save your address'
-      });
+      showInfo('Please login to save your address');
       navigation.navigate('Login');
     }
   };
@@ -407,10 +393,7 @@ useEffect(() => {
     try {
       const { status } = await Location.requestForegroundPermissionsAsync();
       if (status !== 'granted') {
-        Toast.show({
-          type: 'error',
-          text1: 'Location permission denied'
-        });
+        showError('Location permission denied');
         return;
       }
 
@@ -436,25 +419,14 @@ useEffect(() => {
           if (auth.currentUser) {
             const userRef = doc(db, 'users', auth.currentUser.uid);
             await updateDoc(userRef, { address: newAddress });
-            Toast.show({
-              type: 'success',
-              text1: 'Location updated successfully'
-            });
+            showSuccess('Location updated successfully');
           }
         }
       } catch (error) {
-        console.error("Error fetching location data:", error);
-        Toast.show({
-          type: 'error',
-          text1: 'Failed to get your location'
-        });
+        reportError("Error fetching location data", error, 'Failed to get your location');
       }
     } catch (error) {
-      console.error("Geolocation error:", error);
-      Toast.show({
-        type: 'error',
-        text1: 'Could not access your location'
-      });
+      reportError("Geolocation error", error, 'Could not access your location');
     }
   };
 
@@ -465,87 +437,21 @@ useEffect(() => {
     }
   };
 
+  const requireLogin = (message) => {
+    if (auth.currentUser) return true;
+    showInfo(message);
+    navigation.navigate('Login');
+    return false;
+  };
+
   // Improved cart fetching with error handling
   const fetchCartItems = async (userId) => {
     try {
-      const cartRef = doc(db, "carts", userId);
-      const cartSnap = await getDoc(cartRef);
-      
-      if (!cartSnap.exists()) {
-        // Initialize cart if it doesn't exist
-        await setDoc(cartRef, {
-          items: [],
-          createdAt: new Date(),
-          updatedAt: new Date(),
-          total: 0
-        });
-        setCartItems([]);
-        return [];
-      }
-
-      const cartData = cartSnap.data();
-      const items = cartData.items || [];
-      
-      // Filter out any invalid items
-      const validItems = items.filter(item => 
-        item && item.productId && typeof item.quantity === 'number'
-      );
-
-      if (validItems.length === 0) {
-        setCartItems([]);
-        return [];
-      }
-
-      const productIds = validItems.map(item => item.productId);
-      
-      // Fetch product data in batches of 10 (Firestore limit for 'in' queries)
-      const mergedItems = [];
-      
-      for (let i = 0; i < productIds.length; i += 10) {
-        const batchIds = productIds.slice(i, i + 10);
-        
-        if (batchIds.length > 0) {
-          const productsQuery = query(
-            collection(db, "products"),
-            where(documentId(), "in", batchIds)
-          );
-          
-          const productsSnap = await getDocs(productsQuery);
-          const productsMap = {};
-          
-          productsSnap.forEach(doc => {
-            productsMap[doc.id] = {
-              id: doc.id,
-              ...doc.data()
-            };
-          });
-          
-          // Process this batch of items
-          validItems
-            .filter(item => batchIds.includes(item.productId))
-            .forEach(item => {
-              mergedItems.push({
-                ...item,
-                product: productsMap[item.productId] || {
-                  id: item.productId,
-                  name: "Product not found",
-                  price: 0,
-                  imageUrl: "/placeholder.jpg"
-                }
-              });
-            });
-        }
-      }
-      
+      const mergedItems = await loadCartWithProducts(userId);
       setCartItems(mergedItems);
       return mergedItems;
-      
     } catch (error) {
-      console.error("Error fetching cart items:", error);
-      Toast.show({
-        type: 'error',
-        text1: 'Failed to load cart items'
-      });
+      reportError("Error fetching cart items", error, 'Failed to load cart items');
       setCartItems([]);
       return [];
     }
@@ -555,38 +461,14 @@ useEffect(() => {
   const handleAddToCart = async (product) => {
     try {
       if (!product || !product.id) {
-        Toast.show({
-          type: 'error',
-          text1: 'Invalid product'
-        });
+        showError('Invalid product');
         return false;
       }
 
-      if (!auth.currentUser) {
-        Toast.show({
-          type: 'info',
-          text1: 'Please log in to add items to cart'
-        });
-        navigation.navigate('Login');
-        return false;
-      }
+      if (!requireLogin('Please log in to add items to cart')) return false;
 
       const userId = auth.currentUser.uid;
-      const cartRef = doc(db, "carts", userId);
-      const cartSnap = await getDoc(cartRef);
-      
-      let items = [];
-      if (cartSnap.exists()) {
-        items = [...(cartSnap.data().items || [])];
-      } else {
-        // Initialize cart if it doesn't exist
-        await setDoc(cartRef, {
-          items: [],
-          createdAt: new Date(),
-          updatedAt: new Date(),
-          total: 0
-        });
-      }
+      const items = await loadCartItems(userId);
 
       // Validate product data
       const safeProduct = {
@@ -603,70 +485,30 @@ useEffect(() => {
 
       if (existingIndex >= 0) {
         items[existingIndex].quantity += 1;
-        Toast.show({
-          type: 'success',
-          text1: `Added another ${product.name} to cart`
-        });
+        showSuccess(`Added another ${product.name} to cart`);
       } else {
         items.push(safeProduct);
-        Toast.show({
-          type: 'success',
-          text1: `${product.name} added to cart`
-        });
+        showSuccess(`${product.name} added to cart`);
       }
 
-      // Calculate total
-      const total = items.reduce((sum, item) => {
-        return sum + ((item.price || 0) * (item.quantity || 0));
-      }, 0);
-
-      await updateDoc(cartRef, {
-        items: items.filter(item => item), // Remove any null/undefined
-        updatedAt: new Date(),
-        total: total
-      });
+      await saveCartItems(userId, items);
 
       // Refresh cart items
       await fetchCartItems(userId);
       return true;
     } catch (error) {
-      console.error("Error adding to cart:", error);
-      Toast.show({
-        type: 'error',
-        text1: 'Failed to add item to cart'
-      });
+      reportError("Error adding to cart", error, 'Failed to add item to cart');
       return false;
     }
   };
 
   // Handle quantity change with validation
   const handleQuantityChange = async (productId, change) => {
-    if (!auth.currentUser) {
-      Toast.show({
-        type: 'info',
-        text1: 'Please log in to update your cart'
-      });
-      navigation.navigate('Login');
-      return;
-    }
-    
+    if (!requireLogin('Please log in to update your cart')) return;
+
     try {
       const userId = auth.currentUser.uid;
-      const cartRef = doc(db, 'carts', userId);
-      const cartSnap = await getDoc(cartRef);
-      
-      if (!cartSnap.exists()) {
-        await setDoc(cartRef, {
-          items: [],
-          createdAt: new Date(),
-          updatedAt: new Date(),
-          total: 0
-        });
-        return;
-      }
-      
-      const cartData = cartSnap.data();
-      const items = [...(cartData.items || [])];
+      const items = await loadCartItems(userId);
       const itemIndex = items.findIndex(item => 
         item && item.productId === productId
       );
@@ -679,105 +521,53 @@ useEffect(() => {
       
       if (newQuantity <= 0) {
         updatedItems.splice(itemIndex, 1);
-        Toast.show({
-          type: 'info',
-          text1: `Removed ${currentItem.name || 'item'} from cart`
-        });
+        showInfo(`Removed ${currentItem.name || 'item'} from cart`);
       } else {
         updatedItems[itemIndex] = {
           ...currentItem,
           quantity: newQuantity
         };
       }
-      
-      // Calculate new total
-      const total = updatedItems.reduce((sum, item) => {
-        return sum + ((item.price || 0) * (item.quantity || 0));
-      }, 0);
-      
-      await updateDoc(cartRef, {
-        items: updatedItems.filter(item => item), // Ensure no undefined
-        updatedAt: new Date(),
-        total: total
-      });
+
+      await saveCartItems(userId, updatedItems);
       
       // Refresh cart items
       await fetchCartItems(userId);
       
     } catch (error) {
-      console.error("Error updating quantity:", error);
-      Toast.show({
-        type: 'error',
-        text1: 'Failed to update quantity'
-      });
+      reportError("Error updating quantity", error, 'Failed to update quantity');
     }
   };
 
   // Remove item from cart
   const removeFromCart = async (productId) => {
-    if (!auth.currentUser) {
-      Toast.show({
-        type: 'info',
-        text1: 'Please log in to update your cart'
-      });
-      navigation.navigate('Login');
-      return;
-    }
-    
+    if (!requireLogin('Please log in to update your cart')) return;
+
     try {
       const userId = auth.currentUser.uid;
-      const cartRef = doc(db, 'carts', userId);
-      const cartSnap = await getDoc(cartRef);
-      
-      if (!cartSnap.exists()) return;
-      
-      const cartData = cartSnap.data();
-      const items = [...(cartData.items || [])];
+      const items = await loadCartItems(userId);
       
       // Find item name before removal for toast
       const itemToRemove = items.find(item => item.productId === productId);
       const itemName = itemToRemove ? itemToRemove.name : 'Item';
       
       const updatedItems = items.filter(item => item.productId !== productId);
-      
-      // Calculate new total
-      const total = updatedItems.reduce((sum, item) => {
-        return sum + ((item.price || 0) * (item.quantity || 0));
-      }, 0);
-      
-      await updateDoc(cartRef, {
-        items: updatedItems,
-        updatedAt: new Date(),
-        total: total
-      });
-      
-      Toast.show({
-        type: 'success',
-        text1: `${itemName} removed from cart`
-      });
+
+      await saveCartItems(userId, updatedItems);
+
+      showSuccess(`${itemName} removed from cart`);
       
       // Refresh cart items
       await fetchCartItems(userId);
       
     } catch (error) {
-      console.error("Error removing item from cart:", error);
-      Toast.show({
-        type: 'error',
-        text1: 'Failed to remove item from cart'
-      });
+      reportError("Error removing item from cart", error, 'Failed to remove item from cart');
     }
   };
 
   const toggleAddToWishlist = async (productId) => {
-    if (!userLoggedIn) {
-      Toast.show({
-        type: 'info',
-        text1: 'Please log in to add to wishlist'
-      });
-      navigation.navigate('Login');
-      return;
-    }
-    
+    if (!requireLogin('Please log in to add to wishlist')) return;
+
     try {
       const userId = auth.currentUser.uid;
       const isInWishlist = wishlistItems.some(item => item.productId === productId);
@@ -786,79 +576,44 @@ useEffect(() => {
         // Remove from wishlist
         const wishlistItemId = wishlistItems.find(item => item.productId === productId).id;
         await deleteDoc(doc(db, 'users', userId, 'wishlist', wishlistItemId));
-        Toast.show({
-          type: 'success',
-          text1: 'Removed from wishlist'
-        });
+        showSuccess('Removed from wishlist');
       } else {
         // Add to wishlist
         await addDoc(collection(db, 'users', userId, 'wishlist'), {
           productId: productId,
           addedAt: new Date()
         });
-        Toast.show({
-          type: 'success',
-          text1: 'Added to wishlist'
-        });
+        showSuccess('Added to wishlist');
       }
       
       // Refresh wishlist
       fetchWishlistItems(userId);
     } catch (error) {
-      console.error("Error updating wishlist:", error);
-      Toast.show({
-        type: 'error',
-        text1: 'Failed to update wishlist'
-      });
+      reportError("Error updating wishlist", error, 'Failed to update wishlist');
     }
   };
 
   const handleProductClick = (product) => {
     if (!product || !product.id) return;
-    
-    try {
-      const viewed = [...recentlyViewed];
-      const existingIndex = viewed.findIndex(item => item && item.id === product.id);
-      
-      if (existingIndex !== -1) {
-        viewed.splice(existingIndex, 1);
-      }
-      
-      viewed.unshift(product);
-      
-      const newRecentlyViewed = viewed.slice(0, 5);
-      setRecentlyViewed(newRecentlyViewed);
-      AsyncStorage.setItem('recentlyViewed', JSON.stringify(newRecentlyViewed));
-    } catch (error) {
-      console.error("Error updating recently viewed:", error);
-    }
+
+    const newRecentlyViewed = addRecentlyViewed(recentlyViewed, product);
+    setRecentlyViewed(newRecentlyViewed);
+    saveRecentlyViewed(newRecentlyViewed);
   };
 
-  const getTotalCartItems = () => {
-    return cartItems.reduce((total, item) => total + (item.quantity || 0), 0);
-  };
+  const getTotalCartItems = () => getCartItemCount(cartItems);
 
-  const getTotalCartPrice = () => {
-    return cartItems.reduce((total, item) => {
-      return total + ((item.product?.price || 0) * (item.quantity || 0));
-    }, 0);
-  };
+  const getTotalCartPrice = () => getCartSubtotal(cartItems);
 
 const handleCheckout = async () => {
   // Validate cart and address first
   if (cartItems.length === 0) {
-    Toast.show({
-      type: 'warning',
-      text1: 'Your cart is empty'
-    });
+    showWarning('Your cart is empty');
     return;
   }
   
   if (!userAddress.formatted) {
-    Toast.show({
-      type: 'warning',
-      text1: 'Please set your delivery address first'
-    });
+    showWarning('Please set your delivery address first');
     setIsEditingAddress(true);
     return;
   }
@@ -866,10 +621,7 @@ const handleCheckout = async () => {
   // Validate payment method details
   if (selectedPaymentMethod === 'card') {
     if (!cardDetails.number || !cardDetails.expiry || !cardDetails.cvc || !cardDetails.name) {
-      Toast.show({
-        type: 'warning',
-        text1: 'Please enter your complete card details'
-      });
+      showWarning('Please enter your complete card details');
       return;
     }
     
@@ -884,23 +636,12 @@ const handleCheckout = async () => {
   }
   
   if (!selectedSlot) {
-    Toast.show({
-      type: 'warning',
-      text1: 'Please select a delivery time slot'
-    });
+    showWarning('Please select a delivery time slot');
     return;
   }
   
   try {
-    // Check if user is logged in
-    if (!auth.currentUser) {
-      Toast.show({
-        type: 'info',
-        text1: 'Please log in to checkout'
-      });
-      navigation.navigate('Login');
-      return;
-    }
+    if (!requireLogin('Please log in to checkout')) return;
     
     const userId = auth.currentUser.uid;
     const batch = writeBatch(db);
@@ -931,21 +672,10 @@ const handleCheckout = async () => {
       
       // Calculate shop-specific totals
       const shopSubtotal = shopItems.reduce((sum, item) => sum + (item.price * item.quantity), 0);
-      const deliveryFee = 20; // Example delivery fee
-      const tax = shopSubtotal * 0.08; // Example tax rate
-      const shopTotal = shopSubtotal + deliveryFee + tax;
+      const { deliveryFee, tax, total: shopTotal } = calculateOrderTotals(shopSubtotal);
       
       // Get shop details
-      let shopData = { name: 'Unknown Shop' };
-      try {
-        const shopRef = doc(db, 'shops', shopId);
-        const shopSnap = await getDoc(shopRef);
-        if (shopSnap.exists()) {
-          shopData = shopSnap.data();
-        }
-      } catch (error) {
-        console.error(`Error fetching shop ${shopId} details:`, error);
-      }
+      const shopData = (await getShopData(shopId)) || { name: 'Unknown Shop' };
       
       // Create an order reference
       const orderRef = doc(collection(db, 'orders'));
@@ -1015,12 +745,7 @@ const handleCheckout = async () => {
     }
 
     // Clear the user's cart
-    const cartRef = doc(db, 'carts', userId);
-    batch.set(cartRef, {
-      items: [],
-      updatedAt: new Date(),
-      total: 0
-    });
+    batch.set(doc(db, 'carts', userId), emptyCartPayload());
 
     // Commit all database operations
     await batch.commit();
@@ -1031,13 +756,12 @@ const handleCheckout = async () => {
     setIsCartOpen(false);
     
     // Show success message
-    Toast.show({
-      type: 'success',
-      text1: 'Order placed successfully!',
-      text2: orderIds.length > 1 
-        ? `${orderIds.length} orders created` 
-        : `Order #${orderIds[0].slice(0, 8)}`
-    });
+    showSuccess(
+      'Order placed successfully!',
+      orderIds.length > 1
+        ? `${orderIds.length} orders created`
+        : `Order #${shortId(orderIds[0])}`
+    );
     
     // Navigate to Orders screen
     navigation.navigate('Orders', { 
@@ -1046,12 +770,12 @@ const handleCheckout = async () => {
     });
     
   } catch (error) {
-    console.error("Error placing order:", error);
-    Toast.show({
-      type: 'error',
-      text1: 'Failed to place your order',
-      text2: error.message || 'Please try again later'
-    });
+    reportError(
+      "Error placing order",
+      error,
+      'Failed to place your order',
+      error.message || 'Please try again later'
+    );
   }
 };
 
@@ -1092,7 +816,7 @@ const handleCheckout = async () => {
                 {cartItems.map((item) => (
                   <View key={item.productId} style={styles.cartItem}>
                     <Image 
-                      source={{ uri: item.product?.imageUrl || 'https://via.placeholder.com/100' }}
+                      source={{ uri: item.product?.imageUrl || PLACEHOLDER_IMAGE_SMALL }}
                       style={styles.cartItemImage}
                     />
                     <View style={styles.cartItemDetails}>
@@ -1223,20 +947,22 @@ const handleCheckout = async () => {
               <View style={styles.cartSummary}>
                 <View style={styles.summaryRow}>
                   <Text style={styles.summaryLabel}>Subtotal:</Text>
-                  <Text style={styles.summaryValue}>₹{getTotalCartPrice().toFixed(2)}</Text>
+                  <Text style={styles.summaryValue}>{formatCurrency(getTotalCartPrice())}</Text>
                 </View>
                 <View style={styles.summaryRow}>
                   <Text style={styles.summaryLabel}>Delivery Fee:</Text>
-                  <Text style={styles.summaryValue}>₹20.00</Text>
+                  <Text style={styles.summaryValue}>{formatCurrency(DELIVERY_FEE)}</Text>
                 </View>
                 <View style={styles.summaryRow}>
-                  <Text style={styles.summaryLabel}>Tax (8%):</Text>
-                  <Text style={styles.summaryValue}>₹{(getTotalCartPrice() * 0.08).toFixed(2)}</Text>
+                  <Text style={styles.summaryLabel}>Tax ({TAX_RATE * 100}%):</Text>
+                  <Text style={styles.summaryValue}>
+                    {formatCurrency(calculateOrderTotals(getTotalCartPrice()).tax)}
+                  </Text>
                 </View>
                 <View style={styles.totalRow}>
                   <Text style={styles.totalLabel}>Total:</Text>
                   <Text style={styles.totalValue}>
-                    ₹{(getTotalCartPrice() + 20 + (getTotalCartPrice() * 0.08)).toFixed(2)}
+                    {formatCurrency(calculateOrderTotals(getTotalCartPrice()).total)}
                   </Text>
                 </View>
                 
@@ -1258,24 +984,12 @@ const handleCheckout = async () => {
     if (!auth.currentUser) return;
     
     try {
-      const userId = auth.currentUser.uid;
-      await setDoc(doc(db, 'carts', userId), {
-        items: [],
-        updatedAt: new Date(),
-        total: 0
-      });
-      
+      await clearCart(auth.currentUser.uid);
+
       setCartItems([]);
-      Toast.show({
-        type: 'success',
-        text1: 'Cart cleared'
-      });
+      showSuccess('Cart cleared');
     } catch (error) {
-      console.error("Error clearing cart:", error);
-      Toast.show({
-        type: 'error',
-        text1: 'Failed to clear cart'
-      });
+      reportError("Error clearing cart", error, 'Failed to clear cart');
     }
   };
 
@@ -1410,7 +1124,7 @@ const handleCheckout = async () => {
                 >
                   <View style={styles.productImageContainer}>
                     <Image
-                      source={{uri: item.imageUrl || 'https://via.placeholder.com/150'}}
+                      source={{uri: item.imageUrl || PLACEHOLDER_IMAGE_MEDIUM}}
                       style={styles.productImage}
                     />
                     <TouchableOpacity 
@@ -1456,24 +1170,16 @@ const handleCheckout = async () => {
                     onPress={() => navigation.navigate('OrderDetails', { orderId: order.id })}
                   >
                     <View style={styles.activeOrderHeader}>
-                      <Text style={styles.activeOrderId}>#{order.id.slice(0, 8)}</Text>
+                      <Text style={styles.activeOrderId}>#{shortId(order.id)}</Text>
                       <View style={styles.activeOrderStatusContainer}>
                         <View 
                           style={[
                             styles.activeOrderStatusDot,
-                            { backgroundColor: 
-                              order.status === 'pending' ? '#FFC107' :
-                              order.status === 'confirmed' ? '#2196F3' :
-                              order.status === 'preparing' ? '#FF9800' :
-                              order.status === 'out_for_delivery' ? '#8BC34A' : '#4CAF50'
-                            }
+                            { backgroundColor: getActiveOrderStatusColor(order.status) }
                           ]} 
                         />
                         <Text style={styles.activeOrderStatusText}>
-                          {order.status === 'pending' ? 'Pending' :
-                           order.status === 'confirmed' ? 'Confirmed' :
-                           order.status === 'preparing' ? 'Preparing' :
-                           order.status === 'out_for_delivery' ? 'Out for Delivery' : 'Delivered'}
+                          {getActiveOrderStatusText(order.status)}
                         </Text>
                       </View>
                     </View>
@@ -1484,7 +1190,7 @@ const handleCheckout = async () => {
                     </Text>
                     
                     <Text style={styles.activeOrderTotal}>
-                      ₹{order.total?.toFixed(2) || '0.00'}
+                      {formatCurrency(order.total)}
                     </Text>
                     
                     <View style={styles.activeOrderFooter}>
@@ -1528,7 +1234,7 @@ const handleCheckout = async () => {
               >
                 <View style={styles.productImageContainer}>
                   <Image
-                    source={{uri: item.imageUrl || 'https://via.placeholder.com/150'}}
+                    source={{uri: item.imageUrl || PLACEHOLDER_IMAGE_MEDIUM}}
                     style={styles.productImage}
                   />
                   <TouchableOpacity 
@@ -1740,7 +1446,7 @@ const handleCheckout = async () => {
                     }}
                   >
                     <Image 
-                      source={{uri: item.imageUrl || 'https://via.placeholder.com/100'}}
+                      source={{uri: item.imageUrl || PLACEHOLDER_IMAGE_SMALL}}
                       style={styles.recentlyViewedImage}
                     />
                     <Text style={styles.recentlyViewedName} numberOfLines={1}>
@@ -1775,39 +1481,7 @@ const handleCheckout = async () => {
       {renderCartModal()}
       
       {/* Bottom Navigation */}
-      <View style={styles.bottomNav}>
-        <TouchableOpacity 
-          style={styles.navItem}
-          onPress={() => {}}
-        >
-          <Ionicons name="home" size={24} color="#FF5722" />
-          <Text style={[styles.navText, styles.activeNavText]}>Home</Text>
-        </TouchableOpacity>
-        
-        <TouchableOpacity 
-          style={styles.navItem}
-          onPress={() => navigation.navigate('Categories')}
-        >
-          <Ionicons name="grid-outline" size={24} color="#777" />
-          <Text style={styles.navText}>Categories</Text>
-        </TouchableOpacity>
-        
-        <TouchableOpacity 
-          style={styles.navItem}
-          onPress={() => navigation.navigate('Orders')}
-        >
-          <Ionicons name="receipt-outline" size={24} color="#777" />
-          <Text style={styles.navText}>Orders</Text>
-        </TouchableOpacity>
-        
-        <TouchableOpacity 
-          style={styles.navItem}
-          onPress={() => navigation.navigate('Account')}
-        >
-          <Ionicons name="person-outline" size={24} color="#777" />
-          <Text style={styles.navText}>Account</Text>
-        </TouchableOpacity>
-      </View>
+      <BottomNavBar active="home" />
     </SafeAreaView>
   )};
 
@@ -2579,27 +2253,6 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: '#666',
     marginLeft: 6,
-  },
-  bottomNav: {
-    flexDirection: 'row',
-    justifyContent: 'space-around',
-    alignItems: 'center',
-    backgroundColor: '#FFF',
-    paddingVertical: 12,
-    borderTopWidth: 1,
-    borderTopColor: '#EEE',
-  },
-  navItem: {
-    alignItems: 'center',
-  },
-  navText: {
-    fontSize: 12,
-    color: '#777',
-    marginTop: 4,
-  },
-  activeNavText: {
-    color: '#FF5722',
-    fontWeight: '500',
   },
   clearFilterButton: {
     color: '#FF5722',

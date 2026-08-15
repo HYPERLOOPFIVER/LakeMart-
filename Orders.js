@@ -6,17 +6,27 @@ import {
   FlatList, 
   TouchableOpacity, 
   Image, 
-  ActivityIndicator,
   Modal,
   ScrollView,
   Alert
 } from 'react-native';
-import { collection, query, where, getDocs, doc, updateDoc, getDoc } from 'firebase/firestore';
+import { collection, query, where, getDocs, doc, updateDoc } from 'firebase/firestore';
 import { db } from './Firebase';
 import { getAuth } from 'firebase/auth';
 import { Ionicons } from '@expo/vector-icons';
 import { useNavigation } from '@react-navigation/native';
-import { Toast } from 'react-native-toast-message/lib/src/Toast';
+import BottomNavBar from './components/BottomNavBar';
+import LoadingView from './components/LoadingView';
+import { formatAmount, formatDate, formatDateTime, formatTime, PLACEHOLDER_IMAGE_SMALL, shortId } from './utils/format';
+import {
+  canCancelOrder,
+  getStatusColor,
+  getStatusText,
+  isTimelineStepCompleted,
+  ORDER_TIMELINE,
+  ORDER_TIMESTAMP_ROWS,
+} from './utils/orderStatus';
+import { reportError, showSuccess } from './utils/toast';
 
 const UserOrders = () => {
   const [orders, setOrders] = useState([]);
@@ -68,64 +78,36 @@ const UserOrders = () => {
     fetchOrders();
   }, []);
 
-  const confirmOrderReceived = async (orderId) => {
+  // Writes the status change to Firestore and mirrors it into local state.
+  const updateOrder = async (orderId, updates, { successMessage, errorContext, errorMessage }) => {
     try {
-      const orderRef = doc(db, "orders", orderId);
-      await updateDoc(orderRef, {
-        status: "paymentneed",
-        receivedAt: new Date()
-      });
-      
-      // Update local state
-      setOrders(orders.map(order => 
-        order.id === orderId 
-          ? { ...order, status: "paymentneed", receivedAt: new Date() } 
-          : order
+      await updateDoc(doc(db, "orders", orderId), updates);
+
+      setOrders(orders.map(order =>
+        order.id === orderId ? { ...order, ...updates } : order
       ));
-      
-      Toast.show({
-        type: 'success',
-        text1: 'Order received successfully!',
-      });
+
+      showSuccess(successMessage);
+      return true;
     } catch (err) {
-      console.error("Error confirming order received: ", err);
-      Toast.show({
-        type: 'error',
-        text1: 'Failed to confirm order received',
-        text2: 'Please try again.'
-      });
+      reportError(errorContext, err, errorMessage, 'Please try again.');
+      return false;
     }
   };
 
-  const confirmPayment = async (orderId) => {
-    try {
-      const orderRef = doc(db, "orders", orderId);
-      await updateDoc(orderRef, {
-        status: "payment",
-        paymentStatus: "paid",
-        paidAt: new Date()
-      });
-      
-      // Update local state
-      setOrders(orders.map(order => 
-        order.id === orderId 
-          ? { ...order, status: "payment", paymentStatus: "paid", paidAt: new Date() } 
-          : order
-      ));
-      
-      Toast.show({
-        type: 'success',
-        text1: 'Payment confirmed successfully!',
-      });
-    } catch (err) {
-      console.error("Error confirming payment: ", err);
-      Toast.show({
-        type: 'error',
-        text1: 'Failed to confirm payment',
-        text2: 'Please try again.'
-      });
-    }
-  };
+  const confirmOrderReceived = (orderId) =>
+    updateOrder(orderId, { status: "paymentneed", receivedAt: new Date() }, {
+      successMessage: 'Order received successfully!',
+      errorContext: 'Error confirming order received',
+      errorMessage: 'Failed to confirm order received'
+    });
+
+  const confirmPayment = (orderId) =>
+    updateOrder(orderId, { status: "payment", paymentStatus: "paid", paidAt: new Date() }, {
+      successMessage: 'Payment confirmed successfully!',
+      errorContext: 'Error confirming payment',
+      errorMessage: 'Failed to confirm payment'
+    });
 
   const cancelOrder = async (orderId) => {
     Alert.alert(
@@ -140,39 +122,21 @@ const UserOrders = () => {
           text: "Yes",
           onPress: async () => {
             setCancelLoading(true);
-            try {
-              const orderRef = doc(db, "orders", orderId);
-              await updateDoc(orderRef, {
-                status: "cancelled",
-                cancelledAt: new Date()
-              });
-              
-              // Update local state
-              setOrders(orders.map(order => 
-                order.id === orderId 
-                  ? { ...order, status: "cancelled", cancelledAt: new Date() } 
-                  : order
-              ));
-              
-              // If we're viewing this order in detail view, close it
-              if (selectedOrder && selectedOrder.id === orderId) {
-                setSelectedOrder(null);
-              }
-              
-              Toast.show({
-                type: 'success',
-                text1: 'Order cancelled successfully!',
-              });
-            } catch (err) {
-              console.error("Error cancelling order: ", err);
-              Toast.show({
-                type: 'error',
-                text1: 'Failed to cancel order',
-                text2: 'Please try again.'
-              });
-            } finally {
-              setCancelLoading(false);
+            const cancelled = await updateOrder(orderId, {
+              status: "cancelled",
+              cancelledAt: new Date()
+            }, {
+              successMessage: 'Order cancelled successfully!',
+              errorContext: 'Error cancelling order',
+              errorMessage: 'Failed to cancel order'
+            });
+
+            // If we're viewing this order in detail view, close it
+            if (cancelled && selectedOrder && selectedOrder.id === orderId) {
+              setSelectedOrder(null);
             }
+
+            setCancelLoading(false);
           }
         }
       ]
@@ -183,45 +147,6 @@ const UserOrders = () => {
     setSelectedOrder(order);
   };
 
-  const getStatusText = (status) => {
-    switch(status) {
-      case 'pending': return 'Order Placed';
-      case 'processing': return 'Preparing';
-      case 'shipped': return 'Out for Delivery';
-      case 'arrived': return 'Order Arrived';
-      case 'paymentneed': return 'Payment Needed';
-      case 'payment': return 'Payment Complete';
-      case 'delivered': return 'Delivered';
-      case 'cancelled': return 'Cancelled';
-      default: return status.charAt(0).toUpperCase() + status.slice(1);
-    }
-  };
-
-  const getStatusColor = (status) => {
-    switch(status) {
-      case 'pending': return '#FFC107'; // amber
-      case 'processing': return '#2196F3'; // blue
-      case 'shipped': return '#9C27B0'; // purple
-      case 'arrived': return '#00BCD4'; // cyan
-      case 'paymentneed': return '#FF9800'; // orange
-      case 'payment': return '#4CAF50'; // green
-      case 'delivered': return '#8BC34A'; // light green
-      case 'cancelled': return '#F44336'; // red
-      default: return '#9E9E9E'; // grey
-    }
-  };
-
-  const canCancelOrder = (order) => {
-    return ['pending', 'processing'].includes(order.status);
-  };
-
-  // Helper to ensure amount is a number and formatted properly
-  const formatAmount = (amount) => {
-    if (amount === null || amount === undefined) return '0.00';
-    const numAmount = typeof amount === 'number' ? amount : Number(amount);
-    return isNaN(numAmount) ? '0.00' : numAmount.toFixed(2);
-  };
-
   const renderOrderItem = ({ item }) => (
     <TouchableOpacity 
       style={styles.orderCard}
@@ -230,10 +155,10 @@ const UserOrders = () => {
     >
       <View style={styles.orderHeader}>
         <View style={styles.orderIdDate}>
-          <Text style={styles.orderId}>Order #{item.id.slice(0, 8)}</Text>
+          <Text style={styles.orderId}>Order #{shortId(item.id)}</Text>
           <Text style={styles.orderDate}>
-            {new Date(item.createdAt.seconds * 1000).toLocaleDateString()} at {' '}
-            {new Date(item.createdAt.seconds * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
+            {formatDate(item.createdAt)} at {' '}
+            {formatTime(item.createdAt)}
           </Text>
         </View>
         <View style={[styles.statusBadge, { backgroundColor: getStatusColor(item.status) }]}>
@@ -246,7 +171,7 @@ const UserOrders = () => {
           <View key={index} style={styles.itemPreview}>
             <View style={styles.itemImageContainer}>
               <Image 
-                source={{ uri: orderItem.imageUrl || "https://via.placeholder.com/100" }} 
+                source={{ uri: orderItem.imageUrl || PLACEHOLDER_IMAGE_SMALL }} 
                 style={styles.itemImage} 
               />
               <View style={styles.itemQuantity}>
@@ -326,110 +251,31 @@ const UserOrders = () => {
           
           <ScrollView style={styles.modalContent}>
             <View style={styles.orderStatusTimeline}>
-              <TimelineStep 
-                title="Order Placed"
-                time={new Date(selectedOrder.createdAt.seconds * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
-                isCompleted={selectedOrder.status !== 'cancelled'}
-                isCancelled={selectedOrder.status === 'cancelled'}
-              />
-              
-              <TimelineStep 
-                title="Processing"
-                isCompleted={selectedOrder.status !== 'cancelled' && 
-                  ['processing', 'shipped', 'arrived', 'paymentneed', 'payment', 'delivered'].includes(selectedOrder.status)}
-                isCancelled={selectedOrder.status === 'cancelled'}
-              />
-              
-              <TimelineStep 
-                title="Out for Delivery"
-                isCompleted={selectedOrder.status !== 'cancelled' && 
-                  ['shipped', 'arrived', 'paymentneed', 'payment', 'delivered'].includes(selectedOrder.status)}
-                isCancelled={selectedOrder.status === 'cancelled'}
-              />
-              
-              <TimelineStep 
-                title="Arrived"
-                time={selectedOrder.arrivedAt ? 
-                  new Date(selectedOrder.arrivedAt.seconds * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : null}
-                isCompleted={selectedOrder.status !== 'cancelled' && 
-                  ['arrived', 'paymentneed', 'payment', 'delivered'].includes(selectedOrder.status)}
-                isCancelled={selectedOrder.status === 'cancelled'}
-              />
-              
-              <TimelineStep 
-                title="Order Received"
-                time={selectedOrder.receivedAt ? 
-                  new Date(selectedOrder.receivedAt.seconds * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : null}
-                isCompleted={selectedOrder.status !== 'cancelled' && 
-                  ['paymentneed', 'payment', 'delivered'].includes(selectedOrder.status)}
-                isCancelled={selectedOrder.status === 'cancelled'}
-              />
-              
-              <TimelineStep 
-                title="Payment"
-                time={selectedOrder.paidAt ? 
-                  new Date(selectedOrder.paidAt.seconds * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : null}
-                isCompleted={selectedOrder.status !== 'cancelled' && 
-                  ['payment', 'delivered'].includes(selectedOrder.status)}
-                isCancelled={selectedOrder.status === 'cancelled'}
-              />
-              
-              <TimelineStep 
-                title="Completed"
-                time={selectedOrder.deliveredAt ? 
-                  new Date(selectedOrder.deliveredAt.seconds * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : null}
-                isCompleted={selectedOrder.status !== 'cancelled' && 
-                  selectedOrder.status === 'delivered'}
-                isCancelled={selectedOrder.status === 'cancelled'}
-                isLast={true}
-              />
+              {ORDER_TIMELINE.map((step, index) => (
+                <TimelineStep
+                  key={step.title}
+                  title={step.title}
+                  time={step.timeField ? formatTime(selectedOrder[step.timeField]) : null}
+                  isCompleted={isTimelineStepCompleted(step, selectedOrder.status)}
+                  isCancelled={selectedOrder.status === 'cancelled'}
+                  isLast={index === ORDER_TIMELINE.length - 1}
+                />
+              ))}
             </View>
             
             <View style={styles.infoSection}>
               <Text style={styles.sectionTitle}>Order Information</Text>
               <InfoRow label="Order ID" value={selectedOrder.id} />
-              <InfoRow 
-                label="Date" 
-                value={new Date(selectedOrder.createdAt.seconds * 1000).toLocaleString()} 
-              />
+              <InfoRow label="Date" value={formatDateTime(selectedOrder.createdAt)} />
               <InfoRow label="Status" value={getStatusText(selectedOrder.status)} />
               <InfoRow label="Payment Method" value={selectedOrder.paymentMethod || 'N/A'} />
               <InfoRow label="Payment Status" value={selectedOrder.paymentStatus || 'N/A'} />
               
-              {selectedOrder.arrivedAt && (
-                <InfoRow 
-                  label="Arrived At" 
-                  value={new Date(selectedOrder.arrivedAt.seconds * 1000).toLocaleString()} 
-                />
-              )}
-              
-              {selectedOrder.receivedAt && (
-                <InfoRow 
-                  label="Received At" 
-                  value={new Date(selectedOrder.receivedAt.seconds * 1000).toLocaleString()} 
-                />
-              )}
-              
-              {selectedOrder.paidAt && (
-                <InfoRow 
-                  label="Paid At" 
-                  value={new Date(selectedOrder.paidAt.seconds * 1000).toLocaleString()} 
-                />
-              )}
-              
-              {selectedOrder.deliveredAt && (
-                <InfoRow 
-                  label="Delivered At" 
-                  value={new Date(selectedOrder.deliveredAt.seconds * 1000).toLocaleString()} 
-                />
-              )}
-              
-              {selectedOrder.cancelledAt && (
-                <InfoRow 
-                  label="Cancelled At" 
-                  value={new Date(selectedOrder.cancelledAt.seconds * 1000).toLocaleString()} 
-                />
-              )}
+              {ORDER_TIMESTAMP_ROWS.map(({ label, field }) => (
+                selectedOrder[field] ? (
+                  <InfoRow key={field} label={label} value={formatDateTime(selectedOrder[field])} />
+                ) : null
+              ))}
             </View>
             
             <View style={styles.infoSection}>
@@ -449,7 +295,7 @@ const UserOrders = () => {
             {selectedOrder.items.map((item, index) => (
               <View key={index} style={styles.orderItemDetail}>
                 <Image 
-                  source={{ uri: item.imageUrl || "https://via.placeholder.com/100" }} 
+                  source={{ uri: item.imageUrl || PLACEHOLDER_IMAGE_SMALL }} 
                   style={styles.orderItemImage} 
                 />
                 <View style={styles.orderItemInfo}>
@@ -569,12 +415,7 @@ const UserOrders = () => {
   );
 
   if (loading) {
-    return (
-      <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color="#FF5722" />
-        <Text style={styles.loadingText}>Loading your orders...</Text>
-      </View>
-    );
+    return <LoadingView message="Loading your orders..." />;
   }
   
   if (error) {
@@ -601,42 +442,6 @@ const UserOrders = () => {
     );
   }
 
-  const renderBottomNavbar = () => (
-    <View style={styles.bottomNav}>
-      <TouchableOpacity 
-        style={styles.navItem}
-        onPress={() => navigation.navigate('Home')}
-      >
-        <Ionicons name="home-outline" size={24} color="#777" />
-        <Text style={styles.navText}>Home</Text>
-      </TouchableOpacity>
-      
-      <TouchableOpacity 
-        style={styles.navItem}
-        onPress={() => navigation.navigate('Categories')}
-      >
-        <Ionicons name="grid-outline" size={24} color="#777" />
-        <Text style={styles.navText}>Categories</Text>
-      </TouchableOpacity>
-      
-      <TouchableOpacity 
-        style={styles.navItem}
-        onPress={() => {}}
-      >
-        <Ionicons name="receipt" size={24} color="#FF5722" />
-        <Text style={[styles.navText, styles.activeNavText]}>Orders</Text>
-      </TouchableOpacity>
-      
-      <TouchableOpacity 
-        style={styles.navItem}
-        onPress={() => navigation.navigate('Account')}
-      >
-        <Ionicons name="person-outline" size={24} color="#777" />
-        <Text style={styles.navText}>Account</Text>
-      </TouchableOpacity>
-    </View>
-  );
-
   return (
     <View style={styles.container}>
       <View style={styles.header}>
@@ -652,7 +457,7 @@ const UserOrders = () => {
       />
       
       {renderOrderDetailsModal()}
-      {renderBottomNavbar()}
+      <BottomNavBar active="orders" style={styles.bottomNav} />
     </View>
   );
 };
@@ -673,17 +478,6 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: 'bold',
     color: '#fff',
-  },
-  loadingContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#f5f5f5',
-  },
-  loadingText: {
-    marginTop: 15,
-    fontSize: 16,
-    color: '#666',
   },
   errorContainer: {
     flex: 1,
@@ -1153,20 +947,6 @@ const styles = StyleSheet.create({
     shadowRadius: 3,
     elevation: 5,
   },
-  navItem: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    flex: 1,
-  },
-  navText: {
-    fontSize: 12,
-    marginTop: 2,
-    color: '#777',
-  },
-  activeNavText: {
-    color: '#FF5722',
-    fontWeight: '600',
- },
 });
 
 export default UserOrders;
