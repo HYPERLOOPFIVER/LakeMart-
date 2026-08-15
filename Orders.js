@@ -68,9 +68,47 @@ const UserOrders = () => {
     fetchOrders();
   }, []);
 
+  // Only the signed-in owner of an order may change it, and only from an
+  // expected status. The same constraints must be enforced in Firestore rules.
+  const getOwnedOrder = async (orderId, allowedStatuses) => {
+    const userId = auth.currentUser?.uid;
+    if (!userId) {
+      Toast.show({
+        type: 'error',
+        text1: 'Please log in again to update this order'
+      });
+      return null;
+    }
+
+    const orderRef = doc(db, "orders", orderId);
+    const orderSnap = await getDoc(orderRef);
+
+    if (!orderSnap.exists() || orderSnap.data().userId !== userId) {
+      Toast.show({
+        type: 'error',
+        text1: 'Order not found'
+      });
+      return null;
+    }
+
+    if (allowedStatuses && !allowedStatuses.includes(orderSnap.data().status)) {
+      Toast.show({
+        type: 'warning',
+        text1: 'This order can no longer be updated'
+      });
+      return null;
+    }
+
+    return orderRef;
+  };
+
   const confirmOrderReceived = async (orderId) => {
     try {
-      const orderRef = doc(db, "orders", orderId);
+      const orderRef = await getOwnedOrder(orderId, [
+        'pending', 'confirmed', 'processing', 'preparing', 'shipped', 'out_for_delivery'
+      ]);
+      if (!orderRef) return;
+
       await updateDoc(orderRef, {
         status: "paymentneed",
         receivedAt: new Date()
@@ -97,25 +135,28 @@ const UserOrders = () => {
     }
   };
 
+  // Customers can only report that they paid; `paymentStatus` is set by the
+  // shop/backend after the payment is actually verified.
   const confirmPayment = async (orderId) => {
     try {
-      const orderRef = doc(db, "orders", orderId);
+      const orderRef = await getOwnedOrder(orderId, ['paymentneed']);
+      if (!orderRef) return;
+
       await updateDoc(orderRef, {
         status: "payment",
-        paymentStatus: "paid",
-        paidAt: new Date()
+        paymentReportedAt: new Date()
       });
       
       // Update local state
       setOrders(orders.map(order => 
         order.id === orderId 
-          ? { ...order, status: "payment", paymentStatus: "paid", paidAt: new Date() } 
+          ? { ...order, status: "payment", paymentReportedAt: new Date() } 
           : order
       ));
       
       Toast.show({
         type: 'success',
-        text1: 'Payment confirmed successfully!',
+        text1: 'Payment reported. The shop will confirm it shortly.',
       });
     } catch (err) {
       console.error("Error confirming payment: ", err);
@@ -141,7 +182,14 @@ const UserOrders = () => {
           onPress: async () => {
             setCancelLoading(true);
             try {
-              const orderRef = doc(db, "orders", orderId);
+              const orderRef = await getOwnedOrder(orderId, [
+                'pending', 'confirmed', 'processing', 'preparing'
+              ]);
+              if (!orderRef) {
+                setCancelLoading(false);
+                return;
+              }
+
               await updateDoc(orderRef, {
                 status: "cancelled",
                 cancelledAt: new Date()

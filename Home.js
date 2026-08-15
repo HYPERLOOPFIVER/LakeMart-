@@ -31,6 +31,10 @@ import { RefreshControl } from 'react-native';
 
 const { width, height } = Dimensions.get('window');
 
+const MAX_ORDER_NOTES_LENGTH = 500;
+const MAX_SEARCH_TERM_LENGTH = 100;
+const MAX_ITEM_QUANTITY = 99;
+
 // Manual category list
 const categories = [
   { id: 'fruits', name: 'Fruits', icon: '🍎', image: 'https://images.unsplash.com/photo-1610832958506-aa56368176cf?auto=format&fit=crop&q=80&w=1740&ixlib=rb-4.0.3' },
@@ -71,15 +75,9 @@ export default function Home() {
   const [popularSearches, setPopularSearches] = useState([
     'Milk', 'Bread', 'Eggs', 'Bananas', 'Rice', 'Chicken'
   ]);
-  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState('cash'); // Default to cash on delivery
-  const [cardDetails, setCardDetails] = useState({
-    number: '',
-    expiry: '',
-    cvc: '',
-    name: '',
-    last4: '',
-    brand: ''
-  });
+  // Cash on delivery is the only supported method: card payments require a
+  // PCI-compliant, server-side payment integration.
+  const [selectedPaymentMethod] = useState('cash');
 
   const [activeOrders, setActiveOrders] = useState([]);
 
@@ -209,21 +207,26 @@ useEffect(() => {
     }
   };
 
-  const saveSearchToHistory = async (searchTerm) => {
-    if (!auth.currentUser || !searchTerm.trim()) return;
+  const saveSearchToHistory = async (rawSearchTerm) => {
+    const searchTerm = String(rawSearchTerm || '')
+      .replace(/[\u0000-\u001F\u007F]/g, '')
+      .trim()
+      .slice(0, MAX_SEARCH_TERM_LENGTH);
+
+    if (!auth.currentUser || !searchTerm) return;
     
     try {
       const userId = auth.currentUser.uid;
       const searchHistoryRef = collection(db, 'users', userId, 'searchHistory');
       
       // Check if search term already exists
-      const existingQuery = query(searchHistoryRef, where('query', '==', searchTerm.trim()));
+      const existingQuery = query(searchHistoryRef, where('query', '==', searchTerm));
       const existingDocs = await getDocs(existingQuery);
       
       if (existingDocs.empty) {
         // Add new search term
         await addDoc(searchHistoryRef, {
-          query: searchTerm.trim(),
+          query: searchTerm,
           timestamp: new Date()
         });
       } else {
@@ -368,14 +371,38 @@ useEffect(() => {
   };
 
   const handleAddressChange = (name, value) => {
+    const limits = { street: 200, city: 100, state: 100, pincode: 10, formatted: 400 };
+    const sanitized = String(value)
+      .replace(/[\u0000-\u001F\u007F]/g, '')
+      .slice(0, limits[name] || 200);
+
     setUserAddress(prev => ({
       ...prev,
-      [name]: value,
+      [name]: sanitized,
       formatted: name === 'formatted' ? value : `${prev.street || ''}, ${prev.city || ''}, ${prev.state || ''}, ${prev.pincode || ''}`.replace(/^,\s*|,\s*$/g, '').replace(/,\s*,/g, ',')
     }));
   };
 
+  const validateAddress = (address) => {
+    if (!address.street?.trim() || !address.city?.trim()) {
+      return 'Please enter at least a street and city';
+    }
+    if (address.pincode && !/^\d{4,10}$/.test(address.pincode.trim())) {
+      return 'Please enter a valid pincode';
+    }
+    return null;
+  };
+
   const saveAddress = async () => {
+    const validationError = validateAddress(userAddress);
+    if (validationError) {
+      Toast.show({
+        type: 'warning',
+        text1: validationError
+      });
+      return;
+    }
+
     if (auth.currentUser) {
       try {
         const userRef = doc(db, 'users', auth.currentUser.uid);
@@ -602,6 +629,13 @@ useEffect(() => {
       );
 
       if (existingIndex >= 0) {
+        if ((items[existingIndex].quantity || 0) >= MAX_ITEM_QUANTITY) {
+          Toast.show({
+            type: 'warning',
+            text1: `You can order at most ${MAX_ITEM_QUANTITY} of this item`
+          });
+          return false;
+        }
         items[existingIndex].quantity += 1;
         Toast.show({
           type: 'success',
@@ -676,6 +710,14 @@ useEffect(() => {
       const updatedItems = [...items];
       const currentItem = updatedItems[itemIndex];
       const newQuantity = (currentItem.quantity || 0) + change;
+      
+      if (newQuantity > MAX_ITEM_QUANTITY) {
+        Toast.show({
+          type: 'warning',
+          text1: `You can order at most ${MAX_ITEM_QUANTITY} of this item`
+        });
+        return;
+      }
       
       if (newQuantity <= 0) {
         updatedItems.splice(itemIndex, 1);
@@ -863,26 +905,16 @@ const handleCheckout = async () => {
     return;
   }
 
-  // Validate payment method details
-  if (selectedPaymentMethod === 'card') {
-    if (!cardDetails.number || !cardDetails.expiry || !cardDetails.cvc || !cardDetails.name) {
-      Toast.show({
-        type: 'warning',
-        text1: 'Please enter your complete card details'
-      });
-      return;
-    }
-    
-    // Process card details
-    cardDetails.last4 = cardDetails.number.slice(-4);
-    // Determine card brand based on first digit
-    const firstDigit = cardDetails.number.charAt(0);
-    if (firstDigit === '4') cardDetails.brand = 'Visa';
-    else if (firstDigit === '5') cardDetails.brand = 'Mastercard';
-    else if (firstDigit === '3') cardDetails.brand = 'Amex';
-    else cardDetails.brand = 'Other';
+  const addressError = validateAddress(userAddress);
+  if (addressError) {
+    Toast.show({
+      type: 'warning',
+      text1: addressError
+    });
+    setIsEditingAddress(true);
+    return;
   }
-  
+
   if (!selectedSlot) {
     Toast.show({
       type: 'warning',
@@ -903,11 +935,50 @@ const handleCheckout = async () => {
     }
     
     const userId = auth.currentUser.uid;
+
+    // Re-read the cart so prices come from the products collection instead of
+    // whatever is cached in local state or stored on the cart document.
+    const freshCartItems = await fetchCartItems(userId);
+    if (freshCartItems.length === 0) {
+      Toast.show({
+        type: 'warning',
+        text1: 'Your cart is empty'
+      });
+      return;
+    }
+
+    const invalidItem = freshCartItems.find(item =>
+      !Number.isInteger(item.quantity) ||
+      item.quantity < 1 ||
+      item.quantity > MAX_ITEM_QUANTITY ||
+      !(Number(item.product?.price) > 0)
+    );
+    if (invalidItem) {
+      Toast.show({
+        type: 'error',
+        text1: 'Your cart contains an invalid item',
+        text2: 'Please review the quantities and try again'
+      });
+      return;
+    }
+
+    const outOfStockItem = freshCartItems.find(item =>
+      typeof item.product?.stock === 'number' && item.product.stock < item.quantity
+    );
+    if (outOfStockItem) {
+      Toast.show({
+        type: 'warning',
+        text1: `${outOfStockItem.product?.name || 'An item'} is out of stock`,
+        text2: 'Please reduce the quantity and try again'
+      });
+      return;
+    }
+
     const batch = writeBatch(db);
     
     // Group cart items by shopId
     const itemsByShop = {};
-    cartItems.forEach(item => {
+    freshCartItems.forEach(item => {
       const shopId = item.product?.shopId || 'default';
       if (!itemsByShop[shopId]) {
         itemsByShop[shopId] = [];
@@ -916,7 +987,7 @@ const handleCheckout = async () => {
         productId: item.productId,
         name: item.product?.name || 'Unknown Product',
         quantity: item.quantity,
-        price: item.product?.price || 0,
+        price: Number(item.product.price),
         imageUrl: item.product?.imageUrl,
         shopId: item.product?.shopId
       });
@@ -970,20 +1041,11 @@ const handleCheckout = async () => {
         createdAt: new Date(),
         updatedAt: new Date(),
         paymentMethod: selectedPaymentMethod,
-        paymentStatus: selectedPaymentMethod === 'cash' ? 'pending' : 'paid',
-        notes: orderNotes
+        // Payment state is never asserted by the client; it is set once the
+        // payment is verified server-side (or on delivery for cash orders).
+        paymentStatus: 'pending',
+        notes: String(orderNotes || '').slice(0, MAX_ORDER_NOTES_LENGTH)
       };
-
-      // Process payment if using card
-      if (selectedPaymentMethod === 'card') {
-        // Here you would integrate with your payment processor
-        // For this example, we're just storing minimal payment info
-        orderData.paymentStatus = 'paid';
-        orderData.paymentDetails = {
-          last4: cardDetails.last4,
-          brand: cardDetails.brand
-        };
-      }
 
       // Add to main orders collection
       batch.set(orderRef, orderData);
@@ -1127,7 +1189,8 @@ const handleCheckout = async () => {
                     style={styles.orderNotesInput}
                     placeholder="Special instructions for your order"
                     value={orderNotes}
-                    onChangeText={setOrderNotes}
+                    onChangeText={(text) => setOrderNotes(text.slice(0, MAX_ORDER_NOTES_LENGTH))}
+                    maxLength={MAX_ORDER_NOTES_LENGTH}
                     multiline
                   />
                 </View>
@@ -1158,65 +1221,11 @@ const handleCheckout = async () => {
                 <View style={styles.paymentMethodContainer}>
                   <Text style={styles.paymentMethodLabel}>Payment Method:</Text>
                   <View style={styles.paymentOptions}>
-                    <TouchableOpacity 
-                      style={[
-                        styles.paymentOption,
-                        selectedPaymentMethod === 'cash' && styles.selectedPaymentOption
-                      ]}
-                      onPress={() => setSelectedPaymentMethod('cash')}
-                    >
-                      <MaterialCommunityIcons name="cash" size={24} color={selectedPaymentMethod === 'cash' ? "#4CAF50" : "#777"} />
+                    <View style={[styles.paymentOption, styles.selectedPaymentOption]}>
+                      <MaterialCommunityIcons name="cash" size={24} color="#4CAF50" />
                       <Text style={styles.paymentOptionText}>Cash on Delivery</Text>
-                    </TouchableOpacity>
-                    
-                    <TouchableOpacity 
-                      style={[
-                        styles.paymentOption,
-                        selectedPaymentMethod === 'card' && styles.selectedPaymentOption
-                      ]}
-                      onPress={() => setSelectedPaymentMethod('card')}
-                    >
-                      <MaterialCommunityIcons name="credit-card" size={24} color={selectedPaymentMethod === 'card' ? "#4CAF50" : "#777"} />
-                      <Text style={styles.paymentOptionText}>Credit/Debit Card</Text>
-                    </TouchableOpacity>
-                  </View>
-                  
-                  {selectedPaymentMethod === 'card' && (
-                    <View style={styles.cardDetailsContainer}>
-                      <TextInput 
-                        style={styles.cardInput}
-                        placeholder="Card Number"
-                        value={cardDetails.number}
-                        onChangeText={(text) => setCardDetails({...cardDetails, number: text})}
-                        keyboardType="numeric"
-                        maxLength={16}
-                      />
-                      <View style={styles.cardRowInputs}>
-                        <TextInput 
-                          style={[styles.cardInput, styles.cardSmallInput]}
-                          placeholder="MM/YY"
-                          value={cardDetails.expiry}
-                          onChangeText={(text) => setCardDetails({...cardDetails, expiry: text})}
-                          keyboardType="numeric"
-                          maxLength={5}
-                        />
-                        <TextInput 
-                          style={[styles.cardInput, styles.cardSmallInput]}
-                          placeholder="CVC"
-                          value={cardDetails.cvc}
-                          onChangeText={(text) => setCardDetails({...cardDetails, cvc: text})}
-                          keyboardType="numeric"
-                          maxLength={3}
-                        />
-                      </View>
-                      <TextInput 
-                        style={styles.cardInput}
-                        placeholder="Name on Card"
-                        value={cardDetails.name}
-                        onChangeText={(text) => setCardDetails({...cardDetails, name: text})}
-                      />
                     </View>
-                  )}
+                  </View>
                 </View>
               </ScrollView>
               
@@ -2446,23 +2455,6 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: '#333',
     marginLeft: 8,
-  },
-  cardDetailsContainer: {
-    marginTop: 10,
-  },
-  cardInput: {
-    backgroundColor: '#F5F5F5',
-    borderRadius: 8,
-    padding: 12,
-    marginBottom: 10,
-  },
-  cardRowInputs: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-  },
-  cardSmallInput: {
-    flex: 1,
-    marginHorizontal: 5,
   },
   cartSummary: {
     backgroundColor: '#F9F9F9',

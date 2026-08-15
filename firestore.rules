@@ -1,0 +1,95 @@
+rules_version = '2';
+
+// Deploy with: firebase deploy --only firestore:rules
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isShopOwner(shopId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/shops/$(shopId))
+        && get(/databases/$(database)/documents/shops/$(shopId)).data.ownerId == request.auth.uid;
+    }
+
+    // Catalog is world-readable; only shop owners may change their products.
+    // Customers may only decrement stock/purchaseCount at checkout — this
+    // should move to a Firestore trigger so clients never write the catalog.
+    match /products/{productId} {
+      allow read: if true;
+      allow create, delete: if isShopOwner(request.resource.data.shopId);
+      allow update: if isShopOwner(resource.data.shopId)
+        || (
+          isSignedIn()
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['stock', 'purchaseCount', 'updatedAt'])
+          && request.resource.data.stock <= resource.data.stock
+          && request.resource.data.stock >= 0
+          && request.resource.data.purchaseCount >= resource.data.purchaseCount
+        );
+    }
+
+    match /shops/{shopId} {
+      allow read: if true;
+      allow write: if isShopOwner(shopId);
+
+      // Shop-side copy of an order: the customer may create it at checkout,
+      // afterwards only the shop owner may change it.
+      match /orders/{orderId} {
+        allow read: if isShopOwner(shopId) || isOwner(resource.data.userId);
+        allow create: if isOwner(request.resource.data.userId)
+          && request.resource.data.paymentStatus == 'pending'
+          && request.resource.data.status == 'pending';
+        allow update, delete: if isShopOwner(shopId);
+      }
+    }
+
+    match /users/{userId} {
+      allow read, write: if isOwner(userId);
+
+      match /orders/{orderId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId)
+          && request.resource.data.paymentStatus == 'pending';
+        // Historical copy: customers cannot rewrite it.
+        allow update, delete: if false;
+      }
+
+      match /{subcollection}/{docId} {
+        allow read, write: if isOwner(userId);
+      }
+    }
+
+    match /carts/{userId} {
+      allow read, write: if isOwner(userId);
+    }
+
+    match /orders/{orderId} {
+      allow read: if isOwner(resource.data.userId) || isShopOwner(resource.data.shopId);
+
+      // Payment state is never asserted by the customer.
+      allow create: if isOwner(request.resource.data.userId)
+        && request.resource.data.status == 'pending'
+        && request.resource.data.paymentStatus == 'pending'
+        && !('paymentDetails' in request.resource.data);
+
+      // Customers may only move their own order through customer-driven
+      // transitions, and may never touch money-related fields.
+      allow update: if isShopOwner(resource.data.shopId)
+        || (
+          isOwner(resource.data.userId)
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['status', 'updatedAt', 'receivedAt', 'cancelledAt', 'paymentReportedAt'])
+          && request.resource.data.status in ['cancelled', 'paymentneed', 'payment']
+        );
+
+      allow delete: if false;
+    }
+  }
+}
