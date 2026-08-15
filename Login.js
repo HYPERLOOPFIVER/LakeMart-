@@ -224,6 +224,7 @@ const LoginScreen = ({ navigation }) => {
               secureTextEntry={!showPassword}
             />
             <TouchableOpacity 
+              testID="login-password-toggle"
               style={styles.passwordToggle}
               onPress={() => setShowPassword(!showPassword)}
             >
