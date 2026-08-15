@@ -18,7 +18,7 @@ import {
   Platform
 } from 'react-native';
 import { collection, getDocs, doc, getDoc, updateDoc, addDoc, deleteDoc, query, where, limit, setDoc, writeBatch, documentId } from 'firebase/firestore';
-import { db, auth,firestoreDoc } from './Firebase';
+import { db, auth } from './Firebase';
 import { useNavigation } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons, Feather, MaterialCommunityIcons, AntDesign, FontAwesome5 } from '@expo/vector-icons';
@@ -48,6 +48,7 @@ export default function Home() {
   const [orderNotes, setOrderNotes] = useState('');
   const [filteredProducts, setFilteredProducts] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [productsError, setProductsError] = useState(null);
   const [timeSlots, setTimeSlots] = useState([]);
   const [selectedSlot, setSelectedSlot] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -90,11 +91,24 @@ useEffect(() => {
     const unsubscribe = auth.onAuthStateChanged(async (user) => {
       if (user) {
         setUserLoggedIn(true);
-        await fetchUserData(user.uid);
-        await fetchCartItems(user.uid);
-        await fetchWishlistItems(user.uid);
-        await loadSearchHistory(user.uid);
-        await fetchActiveOrders(user.uid);
+        // Load each section independently so one failure does not hide the rest
+        const results = await Promise.allSettled([
+          fetchUserData(user.uid),
+          fetchCartItems(user.uid),
+          fetchWishlistItems(user.uid),
+          loadSearchHistory(user.uid),
+          fetchActiveOrders(user.uid)
+        ]);
+
+        const failures = results.filter(result => result.status === 'rejected');
+        if (failures.length > 0) {
+          failures.forEach(failure => console.error('Error loading account data:', failure.reason));
+          Toast.show({
+            type: 'error',
+            text1: 'Some of your data could not be loaded',
+            text2: 'Pull down to refresh and try again'
+          });
+        }
       } else {
         setUserLoggedIn(false);
         setUserName('');
@@ -103,6 +117,13 @@ useEffect(() => {
         setSearchHistory([]);
         setActiveOrders([]);
       }
+    }, (error) => {
+      console.error('Auth state error:', error);
+      Toast.show({
+        type: 'error',
+        text1: 'Could not verify your session',
+        text2: 'Please sign in again'
+      });
     });
 
     // Fetch all products
@@ -124,10 +145,21 @@ useEffect(() => {
     try {
       const { status } = await Location.requestForegroundPermissionsAsync();
       if (status === 'granted') {
-        getCurrentLocation();
+        await getCurrentLocation();
+      } else {
+        Toast.show({
+          type: 'info',
+          text1: 'Location permission denied',
+          text2: 'Set your delivery address manually'
+        });
       }
     } catch (error) {
       console.error("Error requesting location permission:", error);
+      Toast.show({
+        type: 'error',
+        text1: 'Could not access location services',
+        text2: 'Set your delivery address manually'
+      });
     }
   };
 
@@ -138,33 +170,33 @@ useEffect(() => {
         setRecentlyViewed(JSON.parse(storedItems));
       }
     } catch (error) {
+      // Recently viewed is a non-critical cache: drop the corrupt value and move on
       console.error("Error loading recently viewed items:", error);
+      setRecentlyViewed([]);
+      AsyncStorage.removeItem('recentlyViewed').catch(removeError =>
+        console.error("Error clearing recently viewed cache:", removeError)
+      );
     }
   };
 
   const fetchUserData = async (userId) => {
-    try {
-      const userDoc = await getDoc(doc(db, 'users', userId));
-      if (userDoc.exists()) {
-        const userData = userDoc.data();
-        setUserName(userData.displayName || userData.firstName || '');
-        
-        if (userData.address) {
-          setUserAddress(userData.address);
-        }
+    const userDoc = await getDoc(doc(db, 'users', userId));
+    if (userDoc.exists()) {
+      const userData = userDoc.data();
+      setUserName(userData.displayName || userData.firstName || '');
+
+      if (userData.address) {
+        setUserAddress(userData.address);
       }
-    } catch (error) {
-      console.error("Error fetching user data:", error);
     }
   };
 
- const fetchActiveOrders = async (userId, setActiveOrders) => {
-  try {
+  const fetchActiveOrders = async (userId) => {
     const ordersRef = collection(db, 'users', userId, 'orders');
     const q = query(ordersRef, where('status', 'in', [
       'pending', 'confirmed', 'preparing', 'out_for_delivery'
     ]));
-    
+
     const querySnapshot = await getDocs(q);
     const orders = [];
 
@@ -174,12 +206,12 @@ useEffect(() => {
 
       if (orderData.shopId) {
         try {
-          const shopRef = firestoreDoc(db, 'shops', orderData.shopId);
-          const shopSnap = await getDoc(shopRef);
+          const shopSnap = await getDoc(doc(db, 'shops', orderData.shopId));
           if (shopSnap.exists()) {
             shopName = shopSnap.data().name;
           }
         } catch (error) {
+          // A missing shop must not hide the order itself
           console.error("Error fetching shop details:", error);
         }
       }
@@ -192,21 +224,14 @@ useEffect(() => {
     }
 
     setActiveOrders(orders);
-  } catch (error) {
-    console.error("Error fetching active orders:", error);
-  }
-};
+  };
 
   const loadSearchHistory = async (userId) => {
-    try {
-      const searchHistoryRef = collection(db, 'users', userId, 'searchHistory');
-      const searchHistorySnapshot = await getDocs(query(searchHistoryRef, limit(5)));
-      
-      const searches = searchHistorySnapshot.docs.map(doc => doc.data().query);
-      setSearchHistory(searches);
-    } catch (error) {
-      console.error("Error loading search history:", error);
-    }
+    const searchHistoryRef = collection(db, 'users', userId, 'searchHistory');
+    const searchHistorySnapshot = await getDocs(query(searchHistoryRef, limit(5)));
+
+    const searches = searchHistorySnapshot.docs.map(doc => doc.data().query);
+    setSearchHistory(searches);
   };
 
   const saveSearchToHistory = async (searchTerm) => {
@@ -235,34 +260,32 @@ useEffect(() => {
       }
       
       // Refresh search history
-      loadSearchHistory(userId);
+      await loadSearchHistory(userId);
     } catch (error) {
+      // Search history is best-effort and must not interrupt searching
       console.error("Error saving search history:", error);
     }
   };
 
   const fetchWishlistItems = async (userId) => {
-    try {
-      const wishlistRef = collection(db, 'users', userId, 'wishlist');
-      const wishlistSnapshot = await getDocs(wishlistRef);
-      
-      const wishlistData = [];
-      for (const wishlistDoc of wishlistSnapshot.docs) {
-        wishlistData.push({
-          id: wishlistDoc.id,
-          productId: wishlistDoc.data().productId
-        });
-      }
-      
-      setWishlistItems(wishlistData);
-    } catch (error) {
-      console.error("Error fetching wishlist items:", error);
+    const wishlistRef = collection(db, 'users', userId, 'wishlist');
+    const wishlistSnapshot = await getDocs(wishlistRef);
+
+    const wishlistData = [];
+    for (const wishlistDoc of wishlistSnapshot.docs) {
+      wishlistData.push({
+        id: wishlistDoc.id,
+        productId: wishlistDoc.data().productId
+      });
     }
+
+    setWishlistItems(wishlistData);
   };
 
   const fetchProducts = async (categoryId = null) => {
     try {
       setLoading(true);
+      setProductsError(null);
       let productsQuery;
       
       if (categoryId) {
@@ -291,9 +314,15 @@ useEffect(() => {
       
       setTrendingProducts(trending.length ? trending : products.slice(0, 8));
       setFilteredProducts(products);
-      setLoading(false);
     } catch (error) {
       console.error("Error fetching products:", error);
+      setProductsError(error.message || 'Failed to load products');
+      Toast.show({
+        type: 'error',
+        text1: 'Failed to load products',
+        text2: 'Pull down to refresh and try again'
+      });
+    } finally {
       setLoading(false);
     }
   };
@@ -420,6 +449,11 @@ useEffect(() => {
         const response = await fetch(
           `https://nominatim.openstreetmap.org/reverse?format=json&lat=${location.coords.latitude}&lon=${location.coords.longitude}`
         );
+
+        if (!response.ok) {
+          throw new Error(`Reverse geocoding failed with status ${response.status}`);
+        }
+
         const data = await response.json();
         
         if (data.address) {
@@ -813,7 +847,7 @@ useEffect(() => {
     }
   };
 
-  const handleProductClick = (product) => {
+  const handleProductClick = async (product) => {
     if (!product || !product.id) return;
     
     try {
@@ -828,8 +862,9 @@ useEffect(() => {
       
       const newRecentlyViewed = viewed.slice(0, 5);
       setRecentlyViewed(newRecentlyViewed);
-      AsyncStorage.setItem('recentlyViewed', JSON.stringify(newRecentlyViewed));
+      await AsyncStorage.setItem('recentlyViewed', JSON.stringify(newRecentlyViewed));
     } catch (error) {
+      // Persisting recently viewed is best-effort; navigation must still happen
       console.error("Error updating recently viewed:", error);
     }
   };
@@ -1558,6 +1593,14 @@ const handleCheckout = async () => {
               </TouchableOpacity>
             ))}
           </View>
+        ) : productsError ? (
+          <View style={styles.noResultsContainer}>
+            <Text style={styles.noResultsText}>Couldn't load products</Text>
+            <Text style={styles.errorDetailText}>{productsError}</Text>
+            <TouchableOpacity onPress={() => fetchProducts(selectedCategory)}>
+              <Text style={styles.resetSearchButton}>Retry</Text>
+            </TouchableOpacity>
+          </View>
         ) : (
           <View style={styles.noResultsContainer}>
             
@@ -2029,6 +2072,12 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '500',
     color: '#666',
+    marginBottom: 10,
+  },
+  errorDetailText: {
+    fontSize: 13,
+    color: '#999',
+    textAlign: 'center',
     marginBottom: 10,
   },
   resetSearchButton: {
