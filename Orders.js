@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { 
   View, 
   Text, 
@@ -27,46 +27,52 @@ const UserOrders = () => {
   const auth = getAuth();
   const navigation = useNavigation();
 
-  useEffect(() => {
-    const fetchOrders = async () => {
-      try {
-        const userId = auth.currentUser?.uid;
-        if (!userId) {
-          setError("You must be logged in to view orders");
-          setLoading(false);
-          return;
-        }
+  const fetchOrders = useCallback(async () => {
+    setLoading(true);
+    setError(null);
 
-        const ordersRef = collection(db, "orders");
-        const q = query(ordersRef, where("userId", "==", userId));
-        const querySnapshot = await getDocs(q);
-        
-        const fetchedOrders = [];
-        querySnapshot.forEach((doc) => {
-          // Ensure totalAmount is a number when fetching from Firestore
-          const orderData = doc.data();
-          const normalizedOrder = {
-            ...orderData,
-            totalAmount: typeof orderData.totalAmount === 'number' ? orderData.totalAmount : 0,
-            id: doc.id
-          };
-          fetchedOrders.push(normalizedOrder);
-        });
-        
-        // Sort orders by creation date (newest first)
-        fetchedOrders.sort((a, b) => b.createdAt.seconds - a.createdAt.seconds);
-        
-        setOrders(fetchedOrders);
-        setLoading(false);
-      } catch (err) {
-        console.error("Error fetching orders: ", err);
-        setError("Failed to load orders. Please try again later.");
-        setLoading(false);
+    try {
+      const userId = auth.currentUser?.uid;
+      if (!userId) {
+        setError("You must be logged in to view orders");
+        return;
       }
-    };
 
+      const ordersRef = collection(db, "orders");
+      const q = query(ordersRef, where("userId", "==", userId));
+      const querySnapshot = await getDocs(q);
+
+      const fetchedOrders = [];
+      querySnapshot.forEach((orderDoc) => {
+        // Ensure totalAmount is a number when fetching from Firestore
+        const orderData = orderDoc.data();
+        const normalizedOrder = {
+          ...orderData,
+          items: Array.isArray(orderData.items) ? orderData.items : [],
+          totalAmount: typeof orderData.totalAmount === 'number' ? orderData.totalAmount : 0,
+          id: orderDoc.id
+        };
+        fetchedOrders.push(normalizedOrder);
+      });
+
+      // Sort orders by creation date (newest first); orders without a
+      // timestamp must not break the whole list
+      fetchedOrders.sort((a, b) => getOrderTimestamp(b) - getOrderTimestamp(a));
+
+      setOrders(fetchedOrders);
+    } catch (err) {
+      console.error("Error fetching orders: ", err);
+      setError(err.message
+        ? `Failed to load orders: ${err.message}`
+        : "Failed to load orders. Please try again later.");
+    } finally {
+      setLoading(false);
+    }
+  }, [auth]);
+
+  useEffect(() => {
     fetchOrders();
-  }, []);
+  }, [fetchOrders]);
 
   const confirmOrderReceived = async (orderId) => {
     try {
@@ -183,7 +189,30 @@ const UserOrders = () => {
     setSelectedOrder(order);
   };
 
+  // Firestore timestamps may be missing or already converted to a Date
+  const getOrderTimestamp = (order) => {
+    const createdAt = order?.createdAt;
+    if (!createdAt) return 0;
+    if (typeof createdAt.seconds === 'number') return createdAt.seconds * 1000;
+    if (typeof createdAt.toDate === 'function') return createdAt.toDate().getTime();
+    const parsed = new Date(createdAt).getTime();
+    return isNaN(parsed) ? 0 : parsed;
+  };
+
+  const formatOrderDate = (order, options) => {
+    const timestamp = getOrderTimestamp(order);
+    if (!timestamp) return 'Unknown date';
+    return new Date(timestamp).toLocaleDateString(undefined, options);
+  };
+
+  const formatOrderTime = (order) => {
+    const timestamp = getOrderTimestamp(order);
+    if (!timestamp) return 'Unknown time';
+    return new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  };
+
   const getStatusText = (status) => {
+    if (!status) return 'Unknown';
     switch(status) {
       case 'pending': return 'Order Placed';
       case 'processing': return 'Preparing';
@@ -198,7 +227,7 @@ const UserOrders = () => {
   };
 
   const getStatusColor = (status) => {
-    switch(status) {
+    switch(status || '') {
       case 'pending': return '#FFC107'; // amber
       case 'processing': return '#2196F3'; // blue
       case 'shipped': return '#9C27B0'; // purple
@@ -212,7 +241,7 @@ const UserOrders = () => {
   };
 
   const canCancelOrder = (order) => {
-    return ['pending', 'processing'].includes(order.status);
+    return ['pending', 'processing'].includes(order?.status);
   };
 
   // Helper to ensure amount is a number and formatted properly
@@ -232,8 +261,7 @@ const UserOrders = () => {
         <View style={styles.orderIdDate}>
           <Text style={styles.orderId}>Order #{item.id.slice(0, 8)}</Text>
           <Text style={styles.orderDate}>
-            {new Date(item.createdAt.seconds * 1000).toLocaleDateString()} at {' '}
-            {new Date(item.createdAt.seconds * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
+            {formatOrderDate(item)} at {formatOrderTime(item)}
           </Text>
         </View>
         <View style={[styles.statusBadge, { backgroundColor: getStatusColor(item.status) }]}>
@@ -328,7 +356,7 @@ const UserOrders = () => {
             <View style={styles.orderStatusTimeline}>
               <TimelineStep 
                 title="Order Placed"
-                time={new Date(selectedOrder.createdAt.seconds * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
+                time={formatOrderTime(selectedOrder)}
                 isCompleted={selectedOrder.status !== 'cancelled'}
                 isCancelled={selectedOrder.status === 'cancelled'}
               />
@@ -582,6 +610,9 @@ const UserOrders = () => {
       <View style={styles.errorContainer}>
         <Ionicons name="alert-circle-outline" size={64} color="#FF5722" />
         <Text style={styles.errorText}>{error}</Text>
+        <TouchableOpacity style={styles.retryButton} onPress={fetchOrders}>
+          <Text style={styles.retryButtonText}>Retry</Text>
+        </TouchableOpacity>
       </View>
     );
   }
@@ -691,6 +722,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: '#f5f5f5',
     padding: 20,
+  },
+  retryButton: {
+    marginTop: 16,
+    paddingHorizontal: 24,
+    paddingVertical: 10,
+    borderRadius: 8,
+    backgroundColor: '#FF5722',
+  },
+  retryButtonText: {
+    color: '#fff',
+    fontSize: 15,
+    fontWeight: '600',
   },
   errorText: {
     marginTop: 10,

@@ -42,6 +42,7 @@ const LoginScreen = ({ navigation }) => {
           setRememberMe(true);
         }
       } catch (error) {
+        // A missing/unreadable saved email should not block the login form
         console.error('Error retrieving saved email:', error);
       }
     };
@@ -94,28 +95,41 @@ const LoginScreen = ({ navigation }) => {
 
     try {
       await signInWithEmailAndPassword(auth, email, password);
-      
-      // Handle "Remember Me" functionality
+    } catch (err) {
+      console.error('Login error:', err);
+      setError(getReadableErrorMessage(err.code || err.message));
+      triggerShakeAnimation();
+      await persistLoginFlag('false');
+      setLoading(false);
+      return;
+    }
+
+    // Sign-in succeeded: local persistence is a convenience and must not fail the login
+    try {
       if (rememberMe) {
         await AsyncStorage.setItem('quickmart_email', email);
       } else {
         await AsyncStorage.removeItem('quickmart_email');
       }
-      
       await AsyncStorage.setItem('isLoggedIn', 'true');
-      
-      // Navigate to main app screen
-      setTimeout(() => {
-        navigation.replace('Home');
-      }, 300);
-      
-    } catch (err) {
-      console.error('Login error:', err);
-      setError(getReadableErrorMessage(err.code || err.message));
-      triggerShakeAnimation();
-      await AsyncStorage.setItem('isLoggedIn', 'false');
-    } finally {
-      setLoading(false);
+    } catch (storageError) {
+      console.error('Error saving login preferences:', storageError);
+    }
+
+    setLoading(false);
+
+    // Navigate to main app screen
+    setTimeout(() => {
+      navigation.replace('Home');
+    }, 300);
+  };
+
+  const persistLoginFlag = async (value) => {
+    try {
+      await AsyncStorage.setItem('isLoggedIn', value);
+    } catch (storageError) {
+      // Must never mask the original login failure
+      console.error('Error persisting login state:', storageError);
     }
   };
 
@@ -130,6 +144,10 @@ const LoginScreen = ({ navigation }) => {
         return 'Please enter a valid email address.';
       case 'auth/too-many-requests':
         return 'Too many failed attempts. Please try again later.';
+      case 'auth/invalid-credential':
+        return 'Incorrect email or password. Please try again.';
+      case 'auth/network-request-failed':
+        return 'Network error. Please check your connection and try again.';
       default:
         return 'Login failed. Please check your information and try again.';
     }
@@ -251,7 +269,13 @@ const LoginScreen = ({ navigation }) => {
           {/* Login button */}
           <TouchableOpacity 
             style={[styles.loginButton, loading && styles.loginButtonDisabled]}
-            onPress={handleLogin}
+            onPress={() => {
+              handleLogin().catch(err => {
+                console.error('Unexpected login error:', err);
+                setError('Something went wrong. Please try again.');
+                setLoading(false);
+              });
+            }}
             disabled={loading}
           >
             <Text style={styles.loginButtonText}>

@@ -22,6 +22,7 @@ import {
   orderBy 
 } from 'firebase/firestore';
 import { db, auth } from './Firebase';
+import Toast from 'react-native-toast-message';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useNavigation } from '@react-navigation/native';
 import { 
@@ -69,17 +70,47 @@ export default function Profile() {
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('orders');
   const [recentlyViewed, setRecentlyViewed] = useState([]);
+  const [profileError, setProfileError] = useState(null);
 
   useEffect(() => {
     const unsubscribe = auth.onAuthStateChanged(async (user) => {
-      if (user) {
-        await fetchUserData(user.uid);
-        await fetchOrders(user.uid);
-        await fetchWishlist(user.uid);
-        loadRecentlyViewed();
-      } else {
+      if (!user) {
+        setLoading(false);
         navigation.navigate('Login');
+        return;
       }
+
+      setProfileError(null);
+
+      try {
+        await fetchUserData(user.uid);
+      } catch (error) {
+        console.error("Error fetching user data:", error);
+        setProfileError(error.message || 'Failed to load your profile');
+      }
+
+      // Orders, wishlist and recently viewed load independently: a failure in
+      // one section must not blank out the whole profile
+      const results = await Promise.allSettled([
+        fetchOrders(user.uid),
+        fetchWishlist(user.uid),
+        loadRecentlyViewed()
+      ]);
+
+      const failures = results.filter(result => result.status === 'rejected');
+      if (failures.length > 0) {
+        failures.forEach(failure => console.error("Error loading profile section:", failure.reason));
+        Toast.show({
+          type: 'error',
+          text1: 'Some profile data could not be loaded',
+          text2: 'Please try again later'
+        });
+      }
+
+      setLoading(false);
+    }, (error) => {
+      console.error("Auth state error:", error);
+      setProfileError(error.message || 'Could not verify your session');
       setLoading(false);
     });
 
@@ -87,53 +118,63 @@ export default function Profile() {
   }, [navigation]);
 
   const fetchUserData = async (userId) => {
-    try {
-      const userDoc = await getDoc(doc(db, 'users', userId));
-      if (userDoc.exists()) {
-        setUserData({
-          id: userDoc.id,
-          ...userDoc.data()
-        });
-      }
-    } catch (error) {
-      console.error("Error fetching user data:", error);
+    const userDoc = await getDoc(doc(db, 'users', userId));
+    if (userDoc.exists()) {
+      setUserData({
+        id: userDoc.id,
+        ...userDoc.data()
+      });
+    } else {
+      throw new Error('Your profile could not be found');
     }
   };
 
   const fetchOrders = async (userId) => {
-    try {
-      const ordersRef = collection(db, 'users', userId, 'orders');
-      const q = query(ordersRef, orderBy('createdAt', 'desc'));
-      const querySnapshot = await getDocs(q);
-      
-      const ordersData = [];
-      for (const docSnapshot of querySnapshot.docs) {
-        const orderData = docSnapshot.data();
-        const shopDoc = await getDoc(doc(db, 'shops', orderData.shopId));
-        
-        ordersData.push({
-          id: docSnapshot.id,
-          ...orderData,
-          shopName: shopDoc.exists() ? shopDoc.data().name : 'Unknown Shop',
-          createdDate: orderData.createdAt?.toDate() || new Date()
-        });
+    const ordersRef = collection(db, 'users', userId, 'orders');
+    const q = query(ordersRef, orderBy('createdAt', 'desc'));
+    const querySnapshot = await getDocs(q);
+
+    const ordersData = [];
+    for (const docSnapshot of querySnapshot.docs) {
+      const orderData = docSnapshot.data();
+      let shopName = 'Unknown Shop';
+
+      if (orderData.shopId) {
+        try {
+          const shopDoc = await getDoc(doc(db, 'shops', orderData.shopId));
+          if (shopDoc.exists()) {
+            shopName = shopDoc.data().name;
+          }
+        } catch (error) {
+          // An unreadable shop must not drop the order from the list
+          console.error(`Error fetching shop ${orderData.shopId}:`, error);
+        }
       }
-      
-      setOrders(ordersData);
-    } catch (error) {
-      console.error("Error fetching orders:", error);
+
+      ordersData.push({
+        id: docSnapshot.id,
+        ...orderData,
+        items: Array.isArray(orderData.items) ? orderData.items : [],
+        shopName,
+        createdDate: orderData.createdAt?.toDate?.() || null
+      });
     }
+
+    setOrders(ordersData);
   };
 
   const fetchWishlist = async (userId) => {
-    try {
-      const wishlistRef = collection(db, 'users', userId, 'wishlist');
-      const wishlistSnapshot = await getDocs(wishlistRef);
-      
-      const wishlistItems = [];
-      for (const wishlistDoc of wishlistSnapshot.docs) {
-        const productDoc = await getDoc(doc(db, 'products', wishlistDoc.data().productId));
-        
+    const wishlistRef = collection(db, 'users', userId, 'wishlist');
+    const wishlistSnapshot = await getDocs(wishlistRef);
+
+    const wishlistItems = [];
+    for (const wishlistDoc of wishlistSnapshot.docs) {
+      const productId = wishlistDoc.data().productId;
+      if (!productId) continue;
+
+      try {
+        const productDoc = await getDoc(doc(db, 'products', productId));
+
         if (productDoc.exists()) {
           wishlistItems.push({
             id: wishlistDoc.id,
@@ -141,12 +182,13 @@ export default function Profile() {
             ...productDoc.data()
           });
         }
+      } catch (error) {
+        // Skip the unreadable product but keep the rest of the wishlist
+        console.error(`Error fetching wishlist product ${productId}:`, error);
       }
-      
-      setWishlist(wishlistItems);
-    } catch (error) {
-      console.error("Error fetching wishlist:", error);
     }
+
+    setWishlist(wishlistItems);
   };
 
   const loadRecentlyViewed = async () => {
@@ -156,7 +198,12 @@ export default function Profile() {
         setRecentlyViewed(JSON.parse(storedRecentlyViewed));
       }
     } catch (error) {
+      // Recently viewed is a non-critical cache: drop the corrupt value
       console.error("Error loading recently viewed items:", error);
+      setRecentlyViewed([]);
+      await AsyncStorage.removeItem('recentlyViewed').catch(removeError =>
+        console.error("Error clearing recently viewed cache:", removeError)
+      );
     }
   };
 
@@ -166,6 +213,11 @@ export default function Profile() {
       navigation.navigate('Home');
     } catch (error) {
       console.error("Error signing out:", error);
+      Toast.show({
+        type: 'error',
+        text1: 'Failed to sign out',
+        text2: error.message || 'Please try again'
+      });
     }
   };
 
@@ -187,6 +239,7 @@ export default function Profile() {
   };
 
   const getOrderStatusText = (status) => {
+    if (!status) return 'UNKNOWN';
     return status.replace(/_/g, ' ').toUpperCase();
   };
 
@@ -217,7 +270,9 @@ export default function Profile() {
   if (!userData) {
     return (
       <View style={styles.errorContainer}>
-        <Text style={styles.errorText}>Error loading profile data</Text>
+        <Text style={styles.errorText}>
+          {profileError || 'Error loading profile data'}
+        </Text>
         <TouchableOpacity 
           style={styles.retryButton} 
           onPress={() => navigation.navigate('Login')}
@@ -247,7 +302,7 @@ export default function Profile() {
       </View>
       
       <View style={styles.orderItemsPreview}>
-        {item.items.slice(0, 2).map((orderItem, index) => (
+        {(item.items || []).slice(0, 2).map((orderItem, index) => (
           <View key={index} style={styles.orderItem}>
             <View style={styles.itemImage}>
               {orderItem.imageUrl ? (
@@ -262,7 +317,7 @@ export default function Profile() {
             </View>
           </View>
         ))}
-        {item.items.length > 2 && (
+        {(item.items || []).length > 2 && (
           <View style={styles.moreItems}>
             <Text style={styles.moreItemsText}>+{item.items.length - 2} more items</Text>
           </View>
